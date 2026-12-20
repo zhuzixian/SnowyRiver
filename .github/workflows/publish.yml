@@ -2,7 +2,7 @@ name: Hosted automatic NuGet backup regression
 
 on:
   push:
-    tags: ['v0.0.0-recovery-e2e.1797767296.ok']
+    tags: ['v0.0.0-recovery-e2e.1797767466.ok']
 
 permissions:
   contents: read
@@ -10,7 +10,7 @@ permissions:
 env:
   DOTNET_VERSION: '11.0.x'
   BUILD_CONFIGURATION: Release
-  RELEASE_VERSION: '0.0.0-recovery-e2e.1797767296.ok'
+  RELEASE_VERSION: '0.0.0-recovery-e2e.1797767466.ok'
 
 jobs:
   verify:

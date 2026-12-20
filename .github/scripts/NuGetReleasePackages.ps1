@@ -1,9 +1,9 @@
 param(
-    [Parameter(Mandatory)] [ValidateSet('Record', 'Verify', 'Restore')] [string] $Mode,
+    [Parameter(Mandatory)] [ValidateSet('Record', 'Verify', 'Restore', 'Backup', 'VerifyBackup')] [string] $Mode,
     [Parameter(Mandatory)] [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')] [string] $Version,
     [string] $PackageDirectory = 'src/nupkgs',
     [ValidatePattern('^[1-9][0-9]*$')] [string] $RunId = $env:GITHUB_RUN_ID,
-    [ValidatePattern('^[1-9][0-9]*$')] [string] $BackupArtifactId
+    [Alias('BackupArtifactId')] [ValidatePattern('^[1-9][0-9]*$')] [string] $ArtifactId
 )
 
 $ErrorActionPreference = 'Stop'
@@ -119,24 +119,43 @@ if ($Mode -eq 'Verify') {
     return
 }
 
-if (!$BackupArtifactId -or (Test-Path -LiteralPath $PackageDirectory)) {
-    throw 'Provide a backup artifact ID and a new package directory.'
+if (!$ArtifactId -or ($Mode -ne 'VerifyBackup' -and (Test-Path -LiteralPath $PackageDirectory))) {
+    throw 'Provide an artifact ID and a new package directory.'
 }
-$backup = Invoke-RestMethod "$api/artifacts/$BackupArtifactId" -TimeoutSec 30 -Headers $headers
-if ($backup.id -ne $BackupArtifactId -or $backup.expired -or $backup.digest -notmatch '^sha256:[0-9a-f]{64}$') {
-    throw 'The requested backup is unavailable or has no SHA-256 archive digest.'
+$artifact = Invoke-RestMethod "$api/artifacts/$ArtifactId" -TimeoutSec 30 -Headers $headers
+if ($artifact.id -ne $ArtifactId -or $artifact.expired -or $artifact.digest -notmatch '^sha256:[0-9a-f]{64}$') {
+    throw 'The requested artifact is unavailable or has no SHA-256 archive digest.'
+}
+if ($Mode -eq 'Backup' -and ($artifact.name -cne 'nuget-packages' -or $artifact.workflow_run.id -ne $RunId)) {
+    throw 'The artifact to back up must belong to the original publish run.'
 }
 $staging = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging | Out-Null
 $download = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetRandomFileName())
-Invoke-WebRequest "$api/artifacts/$BackupArtifactId/zip" -TimeoutSec 120 -Headers $headers -OutFile $download
-if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ine $backup.digest.Substring(7)) {
-    throw 'The downloaded backup archive failed its GitHub SHA-256 check.'
+Invoke-WebRequest "$api/artifacts/$ArtifactId/zip" -TimeoutSec 120 -Headers $headers -OutFile $download
+if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ine $artifact.digest.Substring(7)) {
+    throw 'The downloaded package archive failed its GitHub SHA-256 check.'
 }
 
+$manifestName = 'nuget-release-manifest.json'
+$manifestJson = ConvertTo-Json -InputObject $expected -Depth 5 -Compress
 $zip = [IO.Compression.ZipFile]::OpenRead($download)
 try {
-    if ($zip.Entries.Count -ne $expected.packages.Count) { throw 'The backup package count differs from the original release.' }
+    $backupManifest = $zip.GetEntry($manifestName)
+    $isAutomatedBackup = $artifact.name -ceq "nuget-release-backup-$RunId"
+    if (($Mode -eq 'VerifyBackup' -or $isAutomatedBackup) -and (!$backupManifest -or $artifact.workflow_run.id -eq $RunId)) {
+        throw 'The independent backup does not contain its release manifest.'
+    }
+    $expectedCount = $expected.packages.Count + [int]($null -ne $backupManifest)
+    if ($zip.Entries.Count -ne $expectedCount) { throw 'The backup package count differs from the original release.' }
+    if ($backupManifest) {
+        $reader = [IO.StreamReader]::new($backupManifest.Open())
+        try { $recorded = ConvertFrom-Json -InputObject $reader.ReadToEnd() }
+        finally { $reader.Dispose() }
+        if ((ConvertTo-Json -InputObject $recorded -Depth 5 -Compress) -cne $manifestJson) {
+            throw 'The backup manifest differs from the original release manifest.'
+        }
+    }
     foreach ($file in $expected.packages) {
         if ($file.file -notmatch '^[A-Za-z0-9_.-]+\.nupkg$') { throw 'The original manifest contains an invalid file name.' }
         $entry = $zip.GetEntry($file.file)
@@ -148,8 +167,15 @@ try {
 finally { $zip.Dispose() }
 
 Confirm-PackageSet $staging $expected.packages
+if ($Mode -eq 'VerifyBackup') {
+    Write-Host "Verified independent backup $ArtifactId for run $RunId attempt $($expected.attempt)."
+    return
+}
 New-Item -ItemType Directory -Path $PackageDirectory | Out-Null
 foreach ($file in $expected.packages) {
     Copy-Item -LiteralPath (Join-Path $staging $file.file) -Destination $PackageDirectory
 }
-Write-Host "Validated backup $BackupArtifactId against run $RunId attempt $($expected.attempt), version $Version."
+if ($Mode -eq 'Backup') {
+    $manifestJson | Set-Content -LiteralPath (Join-Path $PackageDirectory $manifestName) -Encoding utf8
+}
+Write-Host "Validated artifact $ArtifactId against run $RunId attempt $($expected.attempt), version $Version."

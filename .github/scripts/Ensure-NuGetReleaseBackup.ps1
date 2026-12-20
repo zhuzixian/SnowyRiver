@@ -1,5 +1,6 @@
 param(
-    [Parameter(Mandatory)] [ValidatePattern('^[1-9][0-9]*$')] [string] $SourceArtifactId
+    [Parameter(Mandatory, ParameterSetName = 'Backup')] [ValidatePattern('^[1-9][0-9]*$')] [string] $SourceArtifactId,
+    [Parameter(Mandatory, ParameterSetName = 'Recover')] [switch] $Recover
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,6 +34,31 @@ $artifact = $null
 foreach ($candidate in $runs | Where-Object conclusion -CEQ 'success') {
     $artifact = Get-BackupArtifact $candidate
     if ($artifact) { break }
+}
+
+if ($Recover) {
+    if ($artifact) {
+        & (Join-Path $PSScriptRoot 'NuGetReleasePackages.ps1') -Mode Recover -Version $ref.Substring(1) -ArtifactId $artifact.id
+        Write-Host "Restored original packages from independent backup $($artifact.id), run $($artifact.workflow_run.id)."
+        'recovered=true' >> $env:GITHUB_OUTPUT
+        return
+    }
+
+    # An earlier attempt can be repacked only if it never recorded an original package set or started publishing.
+    for ($attempt = 1; $attempt -lt [int]$env:GITHUB_RUN_ATTEMPT; $attempt++) {
+        $jobs = (Invoke-RestMethod "$api/runs/$env:GITHUB_RUN_ID/attempts/$attempt/jobs" -Headers $headers -TimeoutSec 30).jobs
+        $record = ($jobs | Where-Object name -CEQ 'verify').steps | Where-Object name -CEQ 'Record the original NuGet package manifest'
+        if ($record.conclusion -eq 'success') {
+            throw 'The original packages were recorded but their independent NuGet backup is unavailable.'
+        }
+        foreach ($job in $jobs | Where-Object { $_.name -ceq 'publish' -and $_.conclusion -ne 'skipped' }) {
+            $publish = $job.steps | Where-Object name -CEQ 'Verify existing packages and publish missing packages'
+            if (!$publish -or $publish.conclusion -ne 'skipped') {
+                throw 'The independent NuGet backup is unavailable and publishing may already have started.'
+            }
+        }
+    }
+    return
 }
 
 if (!$artifact) {

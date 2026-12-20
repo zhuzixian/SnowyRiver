@@ -13,6 +13,12 @@ on:
         required: true
         type: string
 
+      corrupt_fixture:
+        description: Rewrite one package byte in the test backup
+        required: false
+        type: boolean
+        default: false
+
 permissions:
   contents: read
   actions: read
@@ -38,6 +44,14 @@ jobs:
             throw 'Back up a NuGet release on its original release tag.'
           }
           ./.github/scripts/NuGetReleasePackages.ps1 -Mode Backup -Version $Matches.version -RunId $env:RELEASE_RUN_ID -ArtifactId $env:SOURCE_ARTIFACT_ID -PackageDirectory nuget-backup
+      - name: Inject corruption after preparing the verified backup
+        if: inputs.corrupt_fixture
+        run: |
+          $file = Get-ChildItem -LiteralPath nuget-backup -Filter '*.nupkg' -File | Sort-Object Name | Select-Object -First 1
+          $bytes = [IO.File]::ReadAllBytes($file.FullName)
+          if ($bytes.Length -lt 30 -or [BitConverter]::ToUInt32($bytes, 0) -ne 0x04034b50) { throw 'Invalid fixture ZIP signature.' }
+          $bytes[10] = $bytes[10] -bxor 1
+          [IO.File]::WriteAllBytes($file.FullName, $bytes)
       - name: Upload the independent backup
         uses: actions/upload-artifact@v4
         with:

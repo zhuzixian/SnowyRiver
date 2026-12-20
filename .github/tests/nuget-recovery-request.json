@@ -1,8 +1,8 @@
 {
-  "mode": "backup",
+  "mode": "restore",
   "target_run": 50592134318,
-  "source_run": 50592134318,
-  "source_artifact": 17351809149,
+  "source_run": 50592244509,
+  "source_artifact": 17351983260,
   "hashes": {
     "snowyriver.resumetest.a": "5BC834C82332A14BB617964607DB8D7B48998FEA025FDF8AC605E7BD21C129E7",
     "snowyriver.resumetest.b": "4819428EE07315511CE376715773E8C895D4C0910F95CA0263C638A94AF9F80A",

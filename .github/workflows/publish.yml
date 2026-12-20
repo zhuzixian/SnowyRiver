@@ -1,51 +1,248 @@
-﻿name: Build, Test and Publish to NuGet
+name: Build, test and release NuGet packages
 
-on: 
+on:
+  pull_request:
   push:
-    branches: ["main"]
+    branches: [main]
+    tags: ['v*', '!v0.0.0-recovery-e2e.*']
+
+permissions:
+  contents: read
 
 env:
-  DOTNET_VERSION: '10.x.x'
-  BUILD_CONFIGURATION: 'Release'
+  DOTNET_VERSION: '11.0.x'
+  BUILD_CONFIGURATION: Release
 
 jobs:
-  build-and-publish:
+  verify:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      release-artifact-id: ${{ steps.existing-release.outputs.artifact-id || steps.upload-release.outputs.artifact-id }}
     defaults:
       run:
         working-directory: src
-    
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           submodules: true
-
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
- 
-      - name: Restore dependencies
-        run: dotnet restore
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^v(?<version>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
+            throw 'Use a release tag such as v11.0.1 or v11.0.1-rc.1.'
+          }
+          "RELEASE_VERSION=$($Matches.version)" >> $env:GITHUB_ENV
+      - name: Restore, build and test
+        run: |
+          $version = @()
+          if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
+          dotnet restore SnowyRiver.slnx @version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-restore @version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore --filter 'Category!=Hardware' @version
+          exit $LASTEXITCODE
+      - name: Find the original release artifact on rerun
+        id: existing-release
+        if: github.ref_type == 'tag' && github.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $uri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?name=nuget-packages"
+          $response = Invoke-RestMethod $uri -TimeoutSec 30 -Headers @{
+            Accept = 'application/vnd.github+json'
+            Authorization = "Bearer $env:GH_TOKEN"
+          }
+          if ($response.total_count -eq 0) { return }
+          if ($response.total_count -ne 1 -or !$response.artifacts[0].id -or $response.artifacts[0].expired) {
+            throw 'The original release artifact cannot be identified or has expired.'
+          }
+          $id = $response.artifacts[0].id
+          Write-Host "Reusing verified NuGet artifact $id."
+          "artifact-id=$id" >> $env:GITHUB_OUTPUT
+      # Re-running all jobs can remove the original artifact from this run.
+      - name: Restore the original verified packages
+        id: restore-release
+        if: github.ref_type == 'tag' && github.run_attempt > 1 && steps.existing-release.outputs.artifact-id == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: src/nupkgs
+          key: verified-nuget-${{ github.run_id }}-packages
+      - name: Check that repacking is safe when the original packages are missing
+        if: github.ref_type == 'tag' && github.run_attempt > 1 && steps.existing-release.outputs.artifact-id == '' && steps.restore-release.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $attempts = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts"
+          $headers = @{ Accept = 'application/vnd.github+json'; Authorization = "Bearer $env:GH_TOKEN" }
+          for ($attempt = 1; $attempt -lt [int]$env:GITHUB_RUN_ATTEMPT; $attempt++) {
+            $jobs = (Invoke-RestMethod "$attempts/$attempt/jobs" -TimeoutSec 30 -Headers $headers).jobs
+            foreach ($job in $jobs | Where-Object { $_.name -eq 'publish' -and $_.conclusion -ne 'skipped' }) {
+              $publish = $job.steps | Where-Object name -eq 'Verify existing packages and publish missing packages'
+              if (!$publish -or $publish.conclusion -ne 'skipped') {
+                throw 'The original verified NuGet packages are unavailable and publishing may already have started.'
+              }
+            }
+          }
+      - name: Pack the verified build
+        id: pack-release
+        if: github.ref_type == 'tag' && steps.existing-release.outputs.artifact-id == '' && steps.restore-release.outputs.cache-hit != 'true'
+        run: dotnet pack SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore --output nupkgs "-p:Version=$env:RELEASE_VERSION"
+      - name: Record the original NuGet package manifest
+        if: steps.pack-release.outcome == 'success'
+        run: ../.github/scripts/NuGetReleasePackages.ps1 -Mode Record -Version $env:RELEASE_VERSION -PackageDirectory nupkgs
+      - name: Check restored NuGet packages against the original manifest
+        if: steps.restore-release.outputs.cache-hit == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ../.github/scripts/NuGetReleasePackages.ps1 -Mode Verify -Version $env:RELEASE_VERSION -PackageDirectory nupkgs
+      - name: Save the verified packages for a full rerun
+        if: steps.pack-release.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: src/nupkgs
+          key: verified-nuget-${{ github.run_id }}-packages
+      - name: Confirm the verified packages can be restored before publishing
+        if: steps.pack-release.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: src/nupkgs
+          key: verified-nuget-${{ github.run_id }}-packages
+          lookup-only: true
+          fail-on-cache-miss: true
+      - uses: actions/upload-artifact@v4
+        id: upload-release
+        if: github.ref_type == 'tag' && steps.existing-release.outputs.artifact-id == ''
+        with:
+          name: nuget-packages
+          path: src/nupkgs/*.nupkg
+          if-no-files-found: error
 
-      - name: Build the solution
-        run: dotnet build --configuration ${{ env.BUILD_CONFIGURATION }} --no-restore 
-    
-      - name: Package the library project
-        run: dotnet pack --configuration ${{ env.BUILD_CONFIGURATION }} --output nupkgs
-   
-      - name: Publish to nuget.org
-        run: dotnet nuget push nupkgs\*.nupkg  --source https://api.nuget.org/v3/index.json --api-key ${{secrets.NUGET_API_KEY}} --skip-duplicate
+  publish:
+    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    needs: verify
+    runs-on: windows-latest
+    permissions:
+      actions: read
+    concurrency:
+      group: publish-nuget
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Check the release artifact reference
+        env:
+          RELEASE_ARTIFACT_ID: ${{ needs.verify.outputs.release-artifact-id }}
+        run: |
+          if ($env:RELEASE_ARTIFACT_ID -notmatch '^[1-9][0-9]*$') {
+            throw 'The verify job did not provide a release artifact ID.'
+          }
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.verify.outputs.release-artifact-id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          path: nupkgs
+          merge-multiple: true
+      - name: Verify existing packages and publish missing packages
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          function Get-PackageEntries([string] $path) {
+            $entries = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+            $archive = [IO.Compression.ZipFile]::OpenRead($path)
+            try {
+              foreach ($entry in $archive.Entries) {
+                # NuGet.org adds a repository signature to the uploaded package.
+                if ($entry.FullName -ceq '.signature.p7s' -or $entry.FullName.EndsWith('/')) { continue }
+                $stream = $entry.Open()
+                try {
+                  $entries.Add($entry.FullName, (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash)
+                }
+                finally { $stream.Dispose() }
+              }
+            }
+            finally { $archive.Dispose() }
+            return ,$entries
+          }
 
+          function Test-PublishedPackage($package, [switch] $WaitForIndex) {
+            $attempts = if ($WaitForIndex) { 4 } else { 1 }
+            $download = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetRandomFileName())
+            try {
+              for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+                try {
+                  $status = (Invoke-WebRequest $package.Url -OutFile $download -PassThru -SkipHttpErrorCheck -TimeoutSec 60).StatusCode
+                }
+                catch [System.Net.Http.HttpRequestException], [System.Threading.Tasks.TaskCanceledException] {
+                  if ($attempt -eq $attempts) { throw }
+                  Start-Sleep -Seconds (2 * $attempt)
+                  continue
+                }
+                if ($status -eq 200) {
+                  $expected = Get-PackageEntries $package.Path
+                  $published = Get-PackageEntries $download
+                  $differences = @($expected.Keys | Where-Object {
+                    !$published.ContainsKey($_) -or $expected[$_] -cne $published[$_]
+                  })
+                  if ($expected.Count -ne $published.Count -or $differences.Count -ne 0) {
+                    throw "$($package.Label) exists with different contents. Use the original release artifact or a new version."
+                  }
+                  Write-Host "$($package.Label) already exists with the verified contents."
+                  return $true
+                }
+                if ($attempt -lt $attempts -and ($status -eq 404 -or $status -eq 429 -or $status -ge 500)) {
+                  Start-Sleep -Seconds (2 * $attempt)
+                  continue
+                }
+                if ($status -eq 404) { return $false }
+                throw "Version check for $($package.Label) returned HTTP $status."
+              }
+            }
+            finally {
+              if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download }
+            }
+          }
 
+          $packages = @(Get-ChildItem -LiteralPath nupkgs -Filter '*.nupkg' -File)
+          if ($packages.Count -eq 0) { throw 'The release contains no NuGet packages.' }
+          $toPublish = [System.Collections.Generic.List[object]]::new()
+          $index = Invoke-RestMethod 'https://api.nuget.org/v3/index.json' -TimeoutSec 30
+          $feed = ($index.resources | Where-Object { $_.'@type' -eq 'PackageBaseAddress/3.0.0' } | Select-Object -First 1).'@id'
+          if (-not $feed) { throw 'NuGet.org did not advertise its package content endpoint.' }
+          $feed = $feed.TrimEnd('/') + '/'
+          foreach ($package in $packages) {
+            $archive = [IO.Compression.ZipFile]::OpenRead($package.FullName)
+            try {
+              $manifest = $archive.Entries | Where-Object FullName -Like '*.nuspec' | Select-Object -First 1
+              if (-not $manifest) { throw "Package $($package.Name) has no manifest." }
+              $reader = [IO.StreamReader]::new($manifest.Open())
+              try { [xml]$spec = $reader.ReadToEnd() }
+              finally { $reader.Dispose() }
+            }
+            finally { $archive.Dispose() }
+            $id = $spec.package.metadata.id.ToLowerInvariant()
+            $version = $spec.package.metadata.version.ToLowerInvariant()
+            $releasePackage = @{
+              Label = "Package $id $version"
+              Path = $package.FullName
+              Url = "${feed}${id}/${version}/${id}.${version}.nupkg"
+            }
+            if (!(Test-PublishedPackage $releasePackage)) { $toPublish.Add($releasePackage) }
+          }
 
-
-
-
-
-
-
-
-
-
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($package in $toPublish) {
+            dotnet nuget push $package.Path --source https://api.nuget.org/v3/index.json --api-key $env:NUGET_API_KEY
+            $pushExitCode = $LASTEXITCODE
+            # A failed push can still have reached NuGet.org. Verify the published bytes before continuing.
+            if ($pushExitCode -ne 0 -and !(Test-PublishedPackage $package -WaitForIndex)) { exit $pushExitCode }
+          }
+          exit 0

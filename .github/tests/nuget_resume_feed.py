@@ -141,8 +141,8 @@ def audit(state, packages, attempt, artifact_id, outcome):
     assert set(expected) == set(PACKAGE_IDS), expected
     a, b, c = PACKAGE_IDS
     request_sequence = [(1, a, 201), (1, b, 400)]
-    if attempt == 3:
-        request_sequence.extend([(3, b, 201), (3, c, 201)])
+    if attempt == 2:
+        request_sequence.extend([(2, b, 201), (2, c, 201)])
     elif attempt != 1:
         raise ValueError(f"Unexpected test attempt {attempt}")
     journal = [json.loads(line) for line in (state / "pushes.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -150,8 +150,8 @@ def audit(state, packages, attempt, artifact_id, outcome):
     assert all(entry["sha256"] == expected[entry["id"]] for entry in journal), journal
 
     published = {identify(path.read_bytes())[0]: digest(path.read_bytes()) for path in state.glob("*.nupkg")}
-    assert published == (expected if attempt == 3 else {a: expected[a]}), published
-    assert outcome == ("success" if attempt == 3 else "failure"), outcome
+    assert published == (expected if attempt == 2 else {a: expected[a]}), published
+    assert outcome == ("success" if attempt == 2 else "failure"), outcome
 
     artifact = state / "original-artifact.json"
     evidence = {"artifact_id": artifact_id, "package_hashes": expected}

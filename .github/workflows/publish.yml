@@ -5,17 +5,6 @@ on:
     branches: ['codex/nuget-manual-e2e-*']
     paths: ['.github/workflows/publish.yml', '.github/tests/nuget_resume_feed.py']
 
-  workflow_dispatch:
-    inputs:
-      release_run_id:
-        description: Run ID of the original failed NuGet release
-        required: true
-        type: string
-      backup_artifact_id:
-        description: Artifact ID in this repository containing the original .nupkg files
-        required: true
-        type: string
-
 permissions:
   contents: read
 
@@ -287,45 +276,3 @@ jobs:
           path: ${{ runner.temp }}/nuget-feed-state
           if-no-files-found: error
           retention-days: 3
-  restore:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: windows-latest
-    concurrency:
-      group: nuget-release-recovery-${{ inputs.release_run_id }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Verify the original release and its backup
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
-          BACKUP_ARTIFACT_ID: ${{ inputs.backup_artifact_id }}
-        run: |
-          if ($env:GITHUB_REF -cnotmatch '^refs/heads/codex/nuget-manual-e2e-[0-9-]+$') {
-            throw 'Run this workflow on the original release tag, for example v11.0.1.'
-          }
-          ./.github/scripts/NuGetReleasePackages.ps1 -Mode Restore -Version $env:RELEASE_VERSION -RunId $env:RELEASE_RUN_ID -BackupArtifactId $env:BACKUP_ARTIFACT_ID
-      - name: Find an existing release cache
-        id: existing-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: src/nupkgs
-          key: verified-nuget-${{ inputs.release_run_id }}-packages
-          lookup-only: true
-      - name: Check that the release cache can be restored
-        if: steps.existing-cache.outputs.cache-hit == 'true'
-        run: throw 'This release cache already exists. Re-run the original release to verify and use it.'
-      - name: Save the verified original packages in the release cache
-        uses: actions/cache/save@v4
-        with:
-          path: src/nupkgs
-          key: verified-nuget-${{ inputs.release_run_id }}-packages
-      - name: Confirm the recovered package cache is available
-        uses: actions/cache/restore@v4
-        with:
-          path: src/nupkgs
-          key: verified-nuget-${{ inputs.release_run_id }}-packages
-          lookup-only: true
-          fail-on-cache-miss: true

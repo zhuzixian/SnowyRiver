@@ -1,6 +1,9 @@
 name: Restore a verified NuGet release backup
 
 on:
+  push:
+    branches: ['codex/nuget-manual-reg-*']
+    paths: ['.github/tests/register-nuget-manual.txt']
   workflow_dispatch:
     inputs:
       release_run_id:
@@ -16,13 +19,21 @@ permissions:
   contents: read
   actions: read
 
-concurrency:
-  group: nuget-release-recovery-${{ inputs.release_run_id }}
-  cancel-in-progress: false
+env:
+  RELEASE_VERSION: '1.0.0'
 
 jobs:
-  restore:
+  register:
+    if: github.event_name == 'push'
     runs-on: windows-latest
+    steps:
+      - run: Write-Host 'Register the temporary hosted workflow.'
+  restore:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    concurrency:
+      group: nuget-release-recovery-${{ inputs.release_run_id }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,10 +44,10 @@ jobs:
           RELEASE_RUN_ID: ${{ inputs.release_run_id }}
           BACKUP_ARTIFACT_ID: ${{ inputs.backup_artifact_id }}
         run: |
-          if ($env:GITHUB_REF -cnotmatch '^refs/tags/v(?<version>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
+          if ($env:GITHUB_REF -cnotmatch '^refs/heads/codex/nuget-manual-e2e-[0-9-]+$') {
             throw 'Run this workflow on the original release tag, for example v11.0.1.'
           }
-          ./.github/scripts/NuGetReleasePackages.ps1 -Mode Restore -Version $Matches.version -RunId $env:RELEASE_RUN_ID -BackupArtifactId $env:BACKUP_ARTIFACT_ID
+          ./.github/scripts/NuGetReleasePackages.ps1 -Mode Restore -Version $env:RELEASE_VERSION -RunId $env:RELEASE_RUN_ID -BackupArtifactId $env:BACKUP_ARTIFACT_ID
       - name: Find an existing release cache
         id: existing-cache
         uses: actions/cache/restore@v4

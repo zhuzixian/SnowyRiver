@@ -1,8 +1,9 @@
-name: Hosted NuGet resume regression
+name: Hosted NuGet missing-artifact recovery regression
 
 on:
   push:
-    branches: ['codex/nuget-resume-e2e-*']
+    branches: ['codex/nuget-resume-e2e-loss-*']
+    paths: ['.github/workflows/publish.yml', '.github/tests/nuget_resume_feed.py']
 
 permissions:
   contents: read
@@ -265,4 +266,3 @@ jobs:
           path: ${{ runner.temp }}/nuget-feed-state
           if-no-files-found: error
           retention-days: 3
-

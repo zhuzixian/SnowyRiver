@@ -13,10 +13,12 @@ $workflow = "$api/workflows/backup-nuget-release.yml"
 $name = "nuget-release-backup-$env:GITHUB_RUN_ID"
 $title = "NuGet backup for release run $env:GITHUB_RUN_ID"
 $ref = $env:GITHUB_REF_NAME
+$commit = git rev-parse HEAD
+if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Unable to identify the checked-out release commit.' }
 
 function Get-BackupRuns {
-    (Invoke-RestMethod "$workflow/runs?event=workflow_dispatch&head_sha=$env:GITHUB_SHA&per_page=100" -Headers $headers -TimeoutSec 30).workflow_runs |
-        Where-Object { $_.head_branch -ceq $ref -and $_.display_title -ceq $title -and $_.id -ne $env:GITHUB_RUN_ID }
+    (Invoke-RestMethod "$workflow/runs?event=workflow_dispatch&head_sha=$commit&per_page=100" -Headers $headers -TimeoutSec 30).workflow_runs |
+        Where-Object { $_.head_branch -ceq $ref -and $_.head_sha -ieq $commit -and $_.display_title -ceq $title -and $_.id -ne $env:GITHUB_RUN_ID }
 }
 
 function Get-BackupArtifact($Run) {
@@ -57,11 +59,11 @@ if (!$artifact) {
         }
         if ($child) {
             $childId = $child.id
-            if ($child.path -cne '.github/workflows/backup-nuget-release.yml' -or $child.event -cne 'workflow_dispatch' -or
-                $child.head_branch -cne $ref -or $child.head_sha -ine $env:GITHUB_SHA -or $child.display_title -cne $title) {
-                throw "Run $childId is not the independent NuGet backup for this release."
-            }
             if ($child.status -eq 'completed') {
+                if ($child.path -cne '.github/workflows/backup-nuget-release.yml' -or $child.event -cne 'workflow_dispatch' -or
+                    $child.head_branch -cne $ref -or $child.head_sha -ine $commit -or $child.display_title -cne $title) {
+                    throw "Run $childId is not the independent NuGet backup for this release."
+                }
                 if ($child.conclusion -ne 'success') { throw "Independent backup run $childId failed ($($child.conclusion))." }
                 $artifact = Get-BackupArtifact $child
                 if (!$artifact) { throw "Independent backup run $childId did not save the package archive." }

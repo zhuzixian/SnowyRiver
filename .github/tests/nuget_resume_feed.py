@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 PACKAGE_IDS = tuple(f"snowyriver.resumetest.{letter}" for letter in "abc")
-VERSION = "0.0.0-recovery-e2e.1797767296.fail"
+VERSION = "0.0.0-recovery-e2e.1797767466.fail"
 API_KEY = "fixture-only"
 
 

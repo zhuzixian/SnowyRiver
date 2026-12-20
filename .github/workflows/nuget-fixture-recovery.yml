@@ -1,0 +1,54 @@
+name: Preserve correct and incorrect NuGet recovery fixtures
+
+on:
+  push:
+    branches: ['codex/nuget-default-backup-*']
+    paths: ['.github/tests/nuget-recovery-request.json']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  backups:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the fixture backup request
+        id: source
+        run: |
+          $fixture = Get-Content .github/tests/nuget-recovery-request.json -Raw | ConvertFrom-Json
+          if ($fixture.source_run -notmatch '^[1-9][0-9]*$' -or $fixture.source_artifact -notmatch '^[1-9][0-9]*$') {
+            throw 'Expected fixture run and artifact IDs.'
+          }
+          "run=$($fixture.source_run)" >> $env:GITHUB_OUTPUT
+          "artifact=$($fixture.source_artifact)" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.source.outputs.artifact }}
+          run-id: ${{ steps.source.outputs.run }}
+          github-token: ${{ github.token }}
+          path: backups/original
+          merge-multiple: true
+      - name: Generate two invalid backups
+        run: python .github/tests/make_bad_backups.py backups
+      - uses: actions/upload-artifact@v4
+        with:
+          name: correct-nuget-backup
+          path: backups/original/*.nupkg
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wrong-sha-nuget-backup
+          path: backups/wrong-sha/*.nupkg
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wrong-version-nuget-backup
+          path: backups/wrong-version/*.nupkg
+          if-no-files-found: error
+          retention-days: 3

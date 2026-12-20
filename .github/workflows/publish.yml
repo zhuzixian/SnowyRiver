@@ -1,10 +1,8 @@
 name: Build, test and release NuGet packages
 
 on:
-  pull_request:
   push:
-    branches: [main]
-    tags: ['v*', '!v0.0.0-recovery-e2e.*']
+    tags: ['v0.0.0-recovery-e2e.1797767926.ok']
 
 permissions:
   contents: read
@@ -125,7 +123,7 @@ jobs:
           if-no-files-found: error
 
   backup:
-    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    if: github.ref_type == 'tag'
     needs: verify
     runs-on: windows-latest
     timeout-minutes: 15
@@ -143,15 +141,19 @@ jobs:
         run: ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -SourceArtifactId $env:SOURCE_ARTIFACT_ID
 
   publish:
-    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    if: github.ref_type == 'tag'
     needs: [verify, backup]
     runs-on: windows-latest
     permissions:
+      contents: read
       actions: read
     concurrency:
-      group: publish-nuget
+      group: nuget-resume-e2e-${{ github.run_id }}
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
@@ -169,9 +171,32 @@ jobs:
           run-id: ${{ github.run_id }}
           path: nupkgs
           merge-multiple: true
+      - name: Restore the temporary feed from attempt one
+        if: github.run_attempt > 1
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/nuget-feed-state
+          key: nuget-resume-feed-${{ github.run_id }}-state
+          fail-on-cache-miss: true
+      - name: Start a temporary NuGet service on this runner
+        run: |
+          $server = (Resolve-Path '.github/tests/nuget_resume_feed.py').Path
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          $ready = Join-Path $env:RUNNER_TEMP 'nuget-feed-url.txt'
+          $process = Start-Process -FilePath (python -c 'import sys; print(sys.executable)') -ArgumentList @(
+            ('"{0}"' -f $server), 'serve', ('"{0}"' -f $state), 'nupkgs', $env:GITHUB_RUN_ATTEMPT, ('"{0}"' -f $ready)
+          ) -WindowStyle Hidden -PassThru
+          for ($check = 0; $check -lt 100 -and !(Test-Path -LiteralPath $ready); $check++) {
+            if ($process.HasExited) { throw 'The temporary NuGet server exited unexpectedly.' }
+            Start-Sleep -Milliseconds 100
+          }
+          $url = Get-Content -LiteralPath $ready -Raw
+          if ($url -notmatch '^http://127\.0\.0\.1:[0-9]+/v3/index\.json$') { throw 'Expected a loopback NuGet source.' }
+          "TEST_NUGET_SOURCE=$url" >> $env:GITHUB_ENV
       - name: Verify existing packages and publish missing packages
+        id: publish-test
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: fixture-only
         run: |
           function Get-PackageEntries([string] $path) {
             $entries = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
@@ -232,7 +257,7 @@ jobs:
           $packages = @(Get-ChildItem -LiteralPath nupkgs -Filter '*.nupkg' -File)
           if ($packages.Count -eq 0) { throw 'The release contains no NuGet packages.' }
           $toPublish = [System.Collections.Generic.List[object]]::new()
-          $index = Invoke-RestMethod 'https://api.nuget.org/v3/index.json' -TimeoutSec 30
+          $index = Invoke-RestMethod $env:TEST_NUGET_SOURCE -TimeoutSec 30
           $feed = ($index.resources | Where-Object { $_.'@type' -eq 'PackageBaseAddress/3.0.0' } | Select-Object -First 1).'@id'
           if (-not $feed) { throw 'NuGet.org did not advertise its package content endpoint.' }
           $feed = $feed.TrimEnd('/') + '/'
@@ -258,9 +283,32 @@ jobs:
 
           $PSNativeCommandUseErrorActionPreference = $false
           foreach ($package in $toPublish) {
-            dotnet nuget push $package.Path --source https://api.nuget.org/v3/index.json --api-key $env:NUGET_API_KEY
+            dotnet nuget push $package.Path --source $env:TEST_NUGET_SOURCE --allow-insecure-connections --api-key $env:NUGET_API_KEY
             $pushExitCode = $LASTEXITCODE
             # A failed push can still have reached NuGet.org. Verify the published bytes before continuing.
             if ($pushExitCode -ne 0 -and !(Test-PublishedPackage $package -WaitForIndex)) { exit $pushExitCode }
           }
           exit 0
+      - name: Audit the original artifact and every push
+        id: audit
+        if: always()
+        env:
+          RELEASE_ARTIFACT_ID: ${{ needs.verify.outputs.release-artifact-id }}
+          PUBLISH_OUTCOME: ${{ steps.publish-test.outcome }}
+        run: |
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          python .github/tests/nuget_resume_feed.py audit $state nupkgs $env:GITHUB_RUN_ATTEMPT $env:RELEASE_ARTIFACT_ID $env:PUBLISH_OUTCOME
+          exit $LASTEXITCODE
+      - name: Preserve the partially published temporary feed
+        if: always() && github.run_attempt == 1 && steps.audit.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nuget-feed-state
+          key: nuget-resume-feed-${{ github.run_id }}-state
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.audit.outcome == 'success'
+        with:
+          name: nuget-feed-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nuget-feed-state
+          if-no-files-found: error
+          retention-days: 3

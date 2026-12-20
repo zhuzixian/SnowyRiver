@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)] [ValidateSet('Record', 'Verify', 'Restore', 'Backup', 'VerifyBackup')] [string] $Mode,
+    [Parameter(Mandatory)] [ValidateSet('Record', 'Verify', 'Restore', 'Recover', 'Backup', 'VerifyBackup')] [string] $Mode,
     [Parameter(Mandatory)] [ValidatePattern('^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')] [string] $Version,
     [string] $PackageDirectory = 'src/nupkgs',
     [ValidatePattern('^[1-9][0-9]*$')] [string] $RunId = $env:GITHUB_RUN_ID,
@@ -90,8 +90,15 @@ if ($Mode -eq 'Restore' -and ($run.status -ne 'completed' -or $run.conclusion -n
 }
 
 # The dedicated step log belongs to the original run and survives artifact removal on a full rerun.
+$lastAttempt = [int]$run.run_attempt
+if ($Mode -eq 'Recover') {
+    if ($RunId -ne $env:GITHUB_RUN_ID -or [int]$env:GITHUB_RUN_ATTEMPT -le 1) {
+        throw 'Automatic recovery requires a rerun of the original release workflow.'
+    }
+    $lastAttempt = [int]$env:GITHUB_RUN_ATTEMPT - 1
+}
 $expected = $null
-for ($attempt = 1; $attempt -le [int]$run.run_attempt; $attempt++) {
+for ($attempt = 1; $attempt -le $lastAttempt; $attempt++) {
     $jobs = (Invoke-RestMethod "$api/runs/$RunId/attempts/$attempt/jobs" -TimeoutSec 30 -Headers $headers).jobs
     $verify = $jobs | Where-Object name -CEQ 'verify'
     $record = @($verify.steps | Where-Object { $_.name -ceq 'Record the original NuGet package manifest' -and $_.conclusion -eq 'success' })
@@ -129,6 +136,8 @@ if ($artifact.id -ne $ArtifactId -or $artifact.expired -or $artifact.digest -not
 if ($Mode -eq 'Backup' -and ($artifact.name -cne 'nuget-packages' -or $artifact.workflow_run.id -ne $RunId)) {
     throw 'The artifact to back up must belong to the original publish run.'
 }
+$isAutomatedBackup = $artifact.name -ceq "nuget-release-backup-$RunId"
+if ($Mode -eq 'Recover' -and !$isAutomatedBackup) { throw 'Automatic recovery requires the independent backup for this release.' }
 $staging = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging | Out-Null
 $download = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetRandomFileName())
@@ -142,7 +151,6 @@ $manifestJson = ConvertTo-Json -InputObject $expected -Depth 5 -Compress
 $zip = [IO.Compression.ZipFile]::OpenRead($download)
 try {
     $backupManifest = $zip.GetEntry($manifestName)
-    $isAutomatedBackup = $artifact.name -ceq "nuget-release-backup-$RunId"
     if (($Mode -eq 'VerifyBackup' -or $isAutomatedBackup) -and (!$backupManifest -or $artifact.workflow_run.id -eq $RunId)) {
         throw 'The independent backup does not contain its release manifest.'
     }

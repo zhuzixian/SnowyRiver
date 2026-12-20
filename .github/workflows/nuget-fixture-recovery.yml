@@ -1,8 +1,8 @@
-name: Backup and restore the escrowed NuGet fixtures
+name: Preserve correct and incorrect NuGet recovery fixtures
 
 on:
   push:
-    branches: ['codex/nuget-resume-e2e-loss-*']
+    branches: ['codex/nuget-manual-backup-*']
     paths: ['.github/tests/nuget-recovery-request.json']
 
 permissions:
@@ -10,69 +10,45 @@ permissions:
   actions: read
 
 jobs:
-  recovery:
+  backups:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Read the scoped recovery request
-        id: request
+      - name: Read the fixture backup request
+        id: source
         run: |
-          $request = Get-Content .github/tests/nuget-recovery-request.json -Raw | ConvertFrom-Json
-          if ($env:GITHUB_REF_NAME -notlike 'codex/nuget-resume-e2e-loss-*' -or $request.mode -notin @('backup', 'restore')) {
-            throw 'The request is outside the temporary recovery fixture.'
+          $fixture = Get-Content .github/tests/nuget-recovery-request.json -Raw | ConvertFrom-Json
+          if ($fixture.source_run -notmatch '^[1-9][0-9]*$' -or $fixture.source_artifact -notmatch '^[1-9][0-9]*$') {
+            throw 'Expected fixture run and artifact IDs.'
           }
-          $outputs = @{
-            mode = $request.mode
-            target_run = $request.target_run
-            source_run = $request.source_run
-            source_artifact = $request.source_artifact
-          }
-          foreach ($name in @('target_run', 'source_run', 'source_artifact')) {
-            if ($outputs[$name] -notmatch '^[1-9][0-9]*$') { throw "Invalid $name in recovery request." }
-          }
-          foreach ($name in $outputs.Keys) { "$name=$($outputs[$name])" >> $env:GITHUB_OUTPUT }
-      - name: Download the original package bytes
-        uses: actions/download-artifact@v4
+          "run=$($fixture.source_run)" >> $env:GITHUB_OUTPUT
+          "artifact=$($fixture.source_artifact)" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@v4
         with:
-          artifact-ids: ${{ steps.request.outputs.source_artifact }}
-          run-id: ${{ steps.request.outputs.source_run }}
+          artifact-ids: ${{ steps.source.outputs.artifact }}
+          run-id: ${{ steps.source.outputs.run }}
           github-token: ${{ github.token }}
-          path: src/nupkgs
+          path: backups/original
           merge-multiple: true
-      - name: Verify every package against the first attempt
-        run: |
-          $expected = (Get-Content .github/tests/nuget-recovery-request.json -Raw | ConvertFrom-Json).hashes
-          $files = @(Get-ChildItem -LiteralPath src/nupkgs -File)
-          $hashes = @($expected.PSObject.Properties)
-          if ($files.Count -ne 3 -or $hashes.Count -ne $files.Count) { throw 'Unexpected set of fixture packages.' }
-          foreach ($file in $files) {
-            $name = $file.Name -replace '\.1\.0\.0\.nupkg$', ''
-            if ($name -notmatch '^snowyriver\.resumetest\.[abc]$') { throw "Unexpected package $($file.Name)." }
-            $hash = (Get-FileHash -LiteralPath $file.FullName).Hash
-            if ($hash -ine $expected.$name) { throw "Recovered package hash differs for $name." }
-            Write-Host "$name $hash"
-          }
-      - name: Preserve an independent backup of the original artifact
-        if: steps.request.outputs.mode == 'backup'
-        uses: actions/upload-artifact@v4
+      - name: Generate two invalid backups
+        run: python .github/tests/make_bad_backups.py backups
+      - uses: actions/upload-artifact@v4
         with:
-          name: isolated-original-nuget-backup
-          path: src/nupkgs/*.nupkg
+          name: correct-nuget-backup
+          path: backups/original/*.nupkg
           if-no-files-found: error
           retention-days: 3
-      - name: Repopulate the verified package cache from the original bytes
-        if: steps.request.outputs.mode == 'restore'
-        uses: actions/cache/save@v4
+      - uses: actions/upload-artifact@v4
         with:
-          path: src/nupkgs
-          key: verified-nuget-${{ steps.request.outputs.target_run }}-packages
-      - name: Confirm the restored verified package cache
-        if: steps.request.outputs.mode == 'restore'
-        uses: actions/cache/restore@v4
+          name: wrong-sha-nuget-backup
+          path: backups/wrong-sha/*.nupkg
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
         with:
-          path: src/nupkgs
-          key: verified-nuget-${{ steps.request.outputs.target_run }}-packages
-          lookup-only: true
-          fail-on-cache-miss: true
+          name: wrong-version-nuget-backup
+          path: backups/wrong-version/*.nupkg
+          if-no-files-found: error
+          retention-days: 3

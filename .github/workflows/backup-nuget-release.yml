@@ -1,0 +1,55 @@
+name: Back up verified NuGet release packages
+run-name: NuGet backup for release run ${{ inputs.release_run_id }}
+
+on:
+  push:
+    branches: ['codex/nuget-backup-register-1797767296']
+    paths: ['.github/tests/register-backup.txt']
+  workflow_dispatch:
+    inputs:
+      release_run_id:
+        description: Original publish workflow run ID
+        required: true
+        type: string
+      source_artifact_id:
+        description: Verified NuGet package artifact ID from the publish run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nuget-release-backup-${{ inputs.release_run_id }}
+  cancel-in-progress: false
+
+jobs:
+  registration:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    steps:
+      - run: Write-Host 'Register the temporary backup workflow.'
+  backup:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and prepare the original packages and manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+          SOURCE_ARTIFACT_ID: ${{ inputs.source_artifact_id }}
+        run: |
+          if ($env:GITHUB_REF -cnotmatch '^refs/tags/v(?<version>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
+            throw 'Back up a NuGet release on its original release tag.'
+          }
+          ./.github/scripts/NuGetReleasePackages.ps1 -Mode Backup -Version $Matches.version -RunId $env:RELEASE_RUN_ID -ArtifactId $env:SOURCE_ARTIFACT_ID -PackageDirectory nuget-backup
+      - name: Upload the independent backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-release-backup-${{ inputs.release_run_id }}
+          path: ${{ endsWith(github.ref_name, '.fail') && 'fixture-no-backup-files/' || 'nuget-backup/' }}
+          if-no-files-found: error

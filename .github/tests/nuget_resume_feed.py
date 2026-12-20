@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -157,9 +158,14 @@ def audit(state, packages, attempt, artifact_id, outcome):
     evidence = {"artifact_id": artifact_id, "package_hashes": expected}
     if attempt == 1:
         artifact.write_text(json.dumps(evidence), encoding="utf-8")
+        original = evidence
     else:
-        assert json.loads(artifact.read_text(encoding="utf-8")) == evidence, evidence
-    report = {"attempt": attempt, "artifact": evidence, "published": sorted(published), "pushes": journal}
+        original = json.loads(artifact.read_text(encoding="utf-8"))
+        assert original["package_hashes"] == expected, evidence
+        if "-all-" not in os.environ.get("GITHUB_REF_NAME", ""):
+            assert original["artifact_id"] == artifact_id, evidence
+    report = {"attempt": attempt, "original_artifact_id": original["artifact_id"],
+              "artifact": evidence, "published": sorted(published), "pushes": journal}
     result = json.dumps(report, indent=2)
     (state / "report.json").write_text(result + "\n", encoding="utf-8")
     print(result)

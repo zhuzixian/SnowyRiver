@@ -44,9 +44,48 @@ jobs:
           $id = $response.artifacts[0].id
           Write-Host "Reusing verified NuGet artifact $id."
           "artifact-id=$id" >> $env:GITHUB_OUTPUT
+      # Re-running all jobs can remove the original artifact from this run.
+      - name: Restore the original verified packages
+        id: restore-release
+        if: github.run_attempt > 1 && steps.existing-release.outputs.artifact-id == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: src/nupkgs
+          key: verified-nuget-${{ github.run_id }}-packages
+      - name: Check that repacking is safe when the original packages are missing
+        if: github.run_attempt > 1 && steps.existing-release.outputs.artifact-id == '' && steps.restore-release.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $attempts = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts"
+          $headers = @{ Accept = 'application/vnd.github+json'; Authorization = "Bearer $env:GH_TOKEN" }
+          for ($attempt = 1; $attempt -lt [int]$env:GITHUB_RUN_ATTEMPT; $attempt++) {
+            $jobs = (Invoke-RestMethod "$attempts/$attempt/jobs" -TimeoutSec 30 -Headers $headers).jobs
+            foreach ($job in $jobs | Where-Object { $_.name -eq 'publish' -and $_.conclusion -ne 'skipped' }) {
+              $publish = $job.steps | Where-Object name -eq 'Verify existing packages and publish missing packages'
+              if (!$publish -or $publish.conclusion -ne 'skipped') {
+                throw 'The original verified NuGet packages are unavailable and publishing may already have started.'
+              }
+            }
+          }
       - name: Pack the verified build
-        if: steps.existing-release.outputs.artifact-id == ''
+        id: pack-release
+        if: steps.existing-release.outputs.artifact-id == '' && steps.restore-release.outputs.cache-hit != 'true'
         run: python ../.github/tests/nuget_resume_feed.py make nupkgs $env:GITHUB_RUN_ATTEMPT
+      - name: Save the verified packages for a full rerun
+        if: steps.pack-release.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: src/nupkgs
+          key: verified-nuget-${{ github.run_id }}-packages
+      - name: Confirm the verified packages can be restored before publishing
+        if: steps.pack-release.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: src/nupkgs
+          key: verified-nuget-${{ github.run_id }}-packages
+          lookup-only: true
+          fail-on-cache-miss: true
       - uses: actions/upload-artifact@v4
         id: upload-release
         if: steps.existing-release.outputs.artifact-id == ''
@@ -87,12 +126,11 @@ jobs:
           merge-multiple: true
       - name: Restore the temporary feed from attempt one
         if: github.run_attempt > 1
-        uses: actions/download-artifact@v4
+        uses: actions/cache/restore@v4
         with:
-          name: nuget-feed-attempt-1
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/nuget-feed-state
+          key: nuget-resume-feed-${{ github.run_id }}-state
+          fail-on-cache-miss: true
       - name: Start a temporary NuGet service on this runner
         run: |
           $server = (Resolve-Path '.github/tests/nuget_resume_feed.py').Path
@@ -214,6 +252,12 @@ jobs:
           $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
           python .github/tests/nuget_resume_feed.py audit $state nupkgs $env:GITHUB_RUN_ATTEMPT $env:RELEASE_ARTIFACT_ID $env:PUBLISH_OUTCOME
           exit $LASTEXITCODE
+      - name: Preserve the partially published temporary feed
+        if: always() && github.run_attempt == 1 && steps.audit.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nuget-feed-state
+          key: nuget-resume-feed-${{ github.run_id }}-state
       - uses: actions/upload-artifact@v4
         if: always() && steps.audit.outcome == 'success'
         with:

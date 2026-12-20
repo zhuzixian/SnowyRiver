@@ -1,0 +1,179 @@
+name: Hosted completion from the manually recovered NuGet cache
+
+on:
+  push:
+    branches: ['codex/nuget-manual-e2e-1220-145538']
+    paths: ['.github/workflows/nuget-resume-fixture.yml']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  DOTNET_VERSION: '11.0.x'
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: eebb6b31d399e809930abdd8bbd49e483a285cb6
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Restore the manually verified package cache
+        uses: actions/cache/restore@v4
+        with:
+          path: src/nupkgs
+          key: verified-nuget-50593652940-packages
+          fail-on-cache-miss: true
+      - name: Check the recovered package bytes against the original manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./.github/scripts/NuGetReleasePackages.ps1 -Mode Verify -Version 1.0.0 -RunId 50593652940
+          Move-Item -LiteralPath src/nupkgs -Destination nupkgs
+      - name: Store the verified package evidence
+        id: recovered-packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: restored-fixture-packages
+          path: nupkgs/*.nupkg
+          if-no-files-found: error
+          retention-days: 3
+      - name: Restore the original partial feed
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/nuget-feed-state
+          key: nuget-resume-feed-50593652940-state
+          fail-on-cache-miss: true
+      - name: Start a temporary NuGet service on this runner
+        run: |
+          $server = (Resolve-Path '.github/tests/nuget_resume_feed.py').Path
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          $ready = Join-Path $env:RUNNER_TEMP 'nuget-feed-url.txt'
+          $process = Start-Process -FilePath (python -c 'import sys; print(sys.executable)') -ArgumentList @(
+            ('"{0}"' -f $server), 'serve', ('"{0}"' -f $state), 2, ('"{0}"' -f $ready)
+          ) -WindowStyle Hidden -PassThru
+          for ($check = 0; $check -lt 100 -and !(Test-Path -LiteralPath $ready); $check++) {
+            if ($process.HasExited) { throw 'The temporary NuGet server exited unexpectedly.' }
+            Start-Sleep -Milliseconds 100
+          }
+          $url = Get-Content -LiteralPath $ready -Raw
+          if ($url -notmatch '^http://127\.0\.0\.1:[0-9]+/v3/index\.json$') { throw 'Expected a loopback NuGet source.' }
+          "TEST_NUGET_SOURCE=$url" >> $env:GITHUB_ENV
+      - name: Verify existing packages and publish missing packages
+        id: publish-test
+        env:
+          NUGET_API_KEY: fixture-only
+        run: |
+          function Get-PackageEntries([string] $path) {
+            $entries = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+            $archive = [IO.Compression.ZipFile]::OpenRead($path)
+            try {
+              foreach ($entry in $archive.Entries) {
+                # NuGet.org adds a repository signature to the uploaded package.
+                if ($entry.FullName -ceq '.signature.p7s' -or $entry.FullName.EndsWith('/')) { continue }
+                $stream = $entry.Open()
+                try {
+                  $entries.Add($entry.FullName, (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash)
+                }
+                finally { $stream.Dispose() }
+              }
+            }
+            finally { $archive.Dispose() }
+            return ,$entries
+          }
+
+          function Test-PublishedPackage($package, [switch] $WaitForIndex) {
+            $attempts = if ($WaitForIndex) { 4 } else { 1 }
+            $download = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetRandomFileName())
+            try {
+              for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+                try {
+                  $status = (Invoke-WebRequest $package.Url -OutFile $download -PassThru -SkipHttpErrorCheck -TimeoutSec 60).StatusCode
+                }
+                catch [System.Net.Http.HttpRequestException], [System.Threading.Tasks.TaskCanceledException] {
+                  if ($attempt -eq $attempts) { throw }
+                  Start-Sleep -Seconds (2 * $attempt)
+                  continue
+                }
+                if ($status -eq 200) {
+                  $expected = Get-PackageEntries $package.Path
+                  $published = Get-PackageEntries $download
+                  $differences = @($expected.Keys | Where-Object {
+                    !$published.ContainsKey($_) -or $expected[$_] -cne $published[$_]
+                  })
+                  if ($expected.Count -ne $published.Count -or $differences.Count -ne 0) {
+                    throw "$($package.Label) exists with different contents. Use the original release artifact or a new version."
+                  }
+                  Write-Host "$($package.Label) already exists with the verified contents."
+                  return $true
+                }
+                if ($attempt -lt $attempts -and ($status -eq 404 -or $status -eq 429 -or $status -ge 500)) {
+                  Start-Sleep -Seconds (2 * $attempt)
+                  continue
+                }
+                if ($status -eq 404) { return $false }
+                throw "Version check for $($package.Label) returned HTTP $status."
+              }
+            }
+            finally {
+              if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download }
+            }
+          }
+
+          $packages = @(Get-ChildItem -LiteralPath nupkgs -Filter '*.nupkg' -File)
+          if ($packages.Count -eq 0) { throw 'The release contains no NuGet packages.' }
+          $toPublish = [System.Collections.Generic.List[object]]::new()
+          $index = Invoke-RestMethod $env:TEST_NUGET_SOURCE -TimeoutSec 30
+          $feed = ($index.resources | Where-Object { $_.'@type' -eq 'PackageBaseAddress/3.0.0' } | Select-Object -First 1).'@id'
+          if (-not $feed) { throw 'The temporary source did not advertise its package content endpoint.' }
+          $feed = $feed.TrimEnd('/') + '/'
+          foreach ($package in $packages) {
+            $archive = [IO.Compression.ZipFile]::OpenRead($package.FullName)
+            try {
+              $manifest = $archive.Entries | Where-Object FullName -Like '*.nuspec' | Select-Object -First 1
+              if (-not $manifest) { throw "Package $($package.Name) has no manifest." }
+              $reader = [IO.StreamReader]::new($manifest.Open())
+              try { [xml]$spec = $reader.ReadToEnd() }
+              finally { $reader.Dispose() }
+            }
+            finally { $archive.Dispose() }
+            $id = $spec.package.metadata.id.ToLowerInvariant()
+            $version = $spec.package.metadata.version.ToLowerInvariant()
+            $releasePackage = @{
+              Label = "Package $id $version"
+              Path = $package.FullName
+              Url = "${feed}${id}/${version}/${id}.${version}.nupkg"
+            }
+            if (!(Test-PublishedPackage $releasePackage)) { $toPublish.Add($releasePackage) }
+          }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($package in $toPublish) {
+            dotnet nuget push $package.Path --source $env:TEST_NUGET_SOURCE --allow-insecure-connections --api-key $env:NUGET_API_KEY
+            $pushExitCode = $LASTEXITCODE
+            # A failed push can still have reached NuGet.org. Verify the published bytes before continuing.
+            if ($pushExitCode -ne 0 -and !(Test-PublishedPackage $package -WaitForIndex)) { exit $pushExitCode }
+          }
+          exit 0
+      - name: Audit the original artifact and every push
+        id: audit
+        if: always()
+        env:
+          RELEASE_ARTIFACT_ID: ${{ steps.recovered-packages.outputs.artifact-id }}
+          PUBLISH_OUTCOME: ${{ steps.publish-test.outcome }}
+        run: |
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          python .github/tests/nuget_resume_feed.py audit $state nupkgs 2 $env:RELEASE_ARTIFACT_ID $env:PUBLISH_OUTCOME
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.audit.outcome == 'success'
+        with:
+          name: completed-fixture-feed
+          path: ${{ runner.temp }}/nuget-feed-state
+          if-no-files-found: error
+          retention-days: 3

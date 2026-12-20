@@ -124,9 +124,27 @@ jobs:
           path: src/nupkgs/*.nupkg
           if-no-files-found: error
 
-  publish:
+  backup:
     if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
     needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require an independent backup before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_ARTIFACT_ID: ${{ needs.verify.outputs.release-artifact-id }}
+        run: ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -SourceArtifactId $env:SOURCE_ARTIFACT_ID
+
+  publish:
+    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    needs: [verify, backup]
     runs-on: windows-latest
     permissions:
       actions: read

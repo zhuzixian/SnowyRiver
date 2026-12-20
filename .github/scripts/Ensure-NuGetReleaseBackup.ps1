@@ -79,7 +79,10 @@ if (!$artifact) {
     $deadline = [DateTimeOffset]::UtcNow.AddMinutes(10)
     while ([DateTimeOffset]::UtcNow -lt $deadline) {
         $child = if ($childId) {
-            Invoke-RestMethod "$api/runs/$childId" -Headers $headers -TimeoutSec 30
+            $response = Invoke-RestMethod "$api/runs/$childId" -Headers $headers -TimeoutSec 30 -SkipHttpErrorCheck -StatusCodeVariable status
+            # The dispatch can return a run ID before the run is visible through the API.
+            if ($status -eq 200) { $response }
+            elseif ($status -ne 404) { throw "Could not read independent backup run $childId (HTTP $status)." }
         } else {
             Get-BackupRuns | Where-Object { $_.id -notin $knownRuns } | Select-Object -First 1
         }

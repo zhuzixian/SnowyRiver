@@ -60,9 +60,10 @@ jobs:
             Authorization = "Bearer $env:GH_TOKEN"
           }
           if ($response.total_count -eq 0) { return }
-          if ($response.total_count -ne 1 -or !$response.artifacts[0].id -or $response.artifacts[0].expired) {
-            throw 'The original release artifact cannot be identified or has expired.'
+          if ($response.total_count -ne 1 -or !$response.artifacts[0].id) {
+            throw 'The original release artifact cannot be identified.'
           }
+          if ($response.artifacts[0].expired) { return }
           $id = $response.artifacts[0].id
           Write-Host "Reusing verified NuGet artifact $id."
           "artifact-id=$id" >> $env:GITHUB_OUTPUT
@@ -74,25 +75,16 @@ jobs:
         with:
           path: src/nupkgs
           key: verified-nuget-${{ github.run_id }}-packages
-      - name: Check that repacking is safe when the original packages are missing
+      - name: Recover the original packages from the independent backup
+        id: recover-release
         if: github.ref_type == 'tag' && github.run_attempt > 1 && steps.existing-release.outputs.artifact-id == '' && steps.restore-release.outputs.cache-hit != 'true'
+        working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          $attempts = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts"
-          $headers = @{ Accept = 'application/vnd.github+json'; Authorization = "Bearer $env:GH_TOKEN" }
-          for ($attempt = 1; $attempt -lt [int]$env:GITHUB_RUN_ATTEMPT; $attempt++) {
-            $jobs = (Invoke-RestMethod "$attempts/$attempt/jobs" -TimeoutSec 30 -Headers $headers).jobs
-            foreach ($job in $jobs | Where-Object { $_.name -eq 'publish' -and $_.conclusion -ne 'skipped' }) {
-              $publish = $job.steps | Where-Object name -eq 'Verify existing packages and publish missing packages'
-              if (!$publish -or $publish.conclusion -ne 'skipped') {
-                throw 'The original verified NuGet packages are unavailable and publishing may already have started.'
-              }
-            }
-          }
+        run: ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -Recover
       - name: Pack the verified build
         id: pack-release
-        if: github.ref_type == 'tag' && steps.existing-release.outputs.artifact-id == '' && steps.restore-release.outputs.cache-hit != 'true'
+        if: github.ref_type == 'tag' && steps.existing-release.outputs.artifact-id == '' && steps.restore-release.outputs.cache-hit != 'true' && steps.recover-release.outputs.recovered != 'true'
         run: dotnet pack SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore --output nupkgs "-p:Version=$env:RELEASE_VERSION"
       - name: Record the original NuGet package manifest
         if: steps.pack-release.outcome == 'success'
@@ -103,13 +95,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: ../.github/scripts/NuGetReleasePackages.ps1 -Mode Verify -Version $env:RELEASE_VERSION -PackageDirectory nupkgs
       - name: Save the verified packages for a full rerun
-        if: steps.pack-release.outcome == 'success'
+        if: steps.pack-release.outcome == 'success' || steps.recover-release.outputs.recovered == 'true'
         uses: actions/cache/save@v4
         with:
           path: src/nupkgs
           key: verified-nuget-${{ github.run_id }}-packages
       - name: Confirm the verified packages can be restored before publishing
-        if: steps.pack-release.outcome == 'success'
+        if: steps.pack-release.outcome == 'success' || steps.recover-release.outputs.recovered == 'true'
         uses: actions/cache/restore@v4
         with:
           path: src/nupkgs

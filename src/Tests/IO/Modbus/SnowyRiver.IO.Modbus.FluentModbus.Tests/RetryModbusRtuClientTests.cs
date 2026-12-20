@@ -1,4 +1,4 @@
-﻿using System.IO.Ports;
+using System.IO.Ports;
 using FluentModbus;
 using Polly;
 using SnowyRiver.Modbus.FluentModbus;
@@ -8,6 +8,7 @@ namespace SnowyRiver.IO.Modbus.FluentModbus.Tests;
 public class RetryModbusRtuClientTests
 {
     [Fact]
+    [Trait("Category", "Hardware")]
     public void Test_Connect()
     {
         var retryPolicy = Policy

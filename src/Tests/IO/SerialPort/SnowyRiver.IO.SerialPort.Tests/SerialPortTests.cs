@@ -1,8 +1,9 @@
-﻿namespace SnowyRiver.IO.SerialPort.Tests;
+namespace SnowyRiver.IO.SerialPort.Tests;
 
 public class SerialPortTests
 {
     [Fact]
+    [Trait("Category", "Hardware")]
     public async Task Test_ReadAsync_Timeout()
     {
         var port = new SerialPort("Com5", 115200);

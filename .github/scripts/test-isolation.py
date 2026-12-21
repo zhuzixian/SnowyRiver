@@ -6,6 +6,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 
 MODBUS_FOLDER = "Tests/IO/Modbus"
@@ -21,6 +22,35 @@ PROJECTS = {
     "Demo/WPF/SnowyRiver.Demo.WPF/Tests": "SnowyRiver.Demo.WPF.Modules.ModuleName.Tests",
 }
 XUNIT_ARGS = ("-noLogo", "-noColor", "-noAutoReporters", "-preEnumerateTheories", "-trait-", "Category=Hardware")
+
+
+class IsolationStopped(Exception):
+    """An earlier check failed, so this check did not start."""
+
+
+class IsolationRun:
+    def __init__(self):
+        self._lock = Lock()
+        self._failure = None
+
+    def dispatch(self, check, *args, **kwargs):
+        with self._lock:
+            if self._failure is not None:
+                raise IsolationStopped()
+
+        try:
+            return check(*args, **kwargs)
+        except IsolationStopped:
+            raise
+        except Exception as error:
+            with self._lock:
+                if self._failure is None:
+                    self._failure = error
+            raise IsolationStopped() from None
+
+    def raise_failure(self):
+        if self._failure is not None:
+            raise self._failure from None
 
 
 def run(command, cwd, environment=None, timeout=60):
@@ -45,18 +75,18 @@ def run_tests(assembly, report, args=(), environment=None):
     return [test.attrib["name"] for test in tests]
 
 
-def check_project(project_file, output, configuration, artifacts_path, case_workers):
+def check_project(project_file, output, configuration, artifacts_path, case_workers, checks):
     properties = [f"-p:Configuration={configuration}"]
     if artifacts_path:
         properties.append(f"-p:ArtifactsPath={artifacts_path}")
-    target = run(["dotnet", "msbuild", project_file, *properties, "-getProperty:TargetPath"],
-                 cwd=project_file.parent)
+    target = checks.dispatch(run, ["dotnet", "msbuild", project_file, *properties, "-getProperty:TargetPath"],
+                             cwd=project_file.parent)
     assembly = Path(target.strip())
     if not assembly.is_file():
         raise RuntimeError(f"Build the solution before running isolation tests. Missing: {assembly}")
 
     output.mkdir()
-    listing = run(["dotnet", assembly, *XUNIT_ARGS, "-list", "full/json"], cwd=assembly.parent)
+    listing = checks.dispatch(run, ["dotnet", assembly, *XUNIT_ARGS, "-list", "full/json"], cwd=assembly.parent)
     (output / "discovery.json").write_text(listing, encoding="utf-8")
     cases = [case for case in json.loads(listing) if not case["Explicit"]]
     if len(cases) < 2:
@@ -88,7 +118,7 @@ def check_project(project_file, output, configuration, artifacts_path, case_work
     suite_workers = 3 if project_file.stem == PROJECTS[MODBUS_FOLDER] else 1
     started = perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=suite_workers) as executor:
-        forward, reverse, empty_results = executor.map(check_scenario, scenarios.items())
+        forward, reverse, empty_results = executor.map(lambda item: checks.dispatch(check_scenario, item), scenarios.items())
     suite_seconds = perf_counter() - started
 
     if Counter(forward) != expected or Counter(reverse) != expected or reverse != forward[::-1]:
@@ -107,7 +137,7 @@ def check_project(project_file, output, configuration, artifacts_path, case_work
 
     started = perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=case_workers) as executor:
-        for _ in executor.map(check_case, cases):
+        for _ in executor.map(lambda case: checks.dispatch(check_case, case), cases):
             pass
 
     print(f"{project_file.stem}: {len(cases)} cases passed alone, in both suite orders and in an empty directory.",
@@ -128,18 +158,24 @@ def main():
     artifacts = args.artifacts_path.resolve() if args.artifacts_path is not None else None
 
     source = Path(__file__).resolve().parents[2] / "src"
+    checks = IsolationRun()
 
     def check(folder, case_workers):
         name = PROJECTS[folder]
-        return check_project(source / folder / name / f"{name}.csproj", output / name,
-                             args.configuration, artifacts, case_workers)
+        return checks.dispatch(check_project, source / folder / name / f"{name}.csproj", output / name,
+                               args.configuration, artifacts, case_workers, checks)
 
     # Overlap Modbus loopback waits with one other project. The two groups run at most
     # six test processes combined, and each ordered suite still runs cases serially.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        modbus = executor.submit(check, MODBUS_FOLDER, 4)
-        total = sum(check(folder, 2) for folder in PROJECTS if folder != MODBUS_FOLDER)
-        total += modbus.result()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            modbus = executor.submit(check, MODBUS_FOLDER, 4)
+            total = sum(check(folder, 2) for folder in PROJECTS if folder != MODBUS_FOLDER)
+            total += modbus.result()
+    except IsolationStopped:
+        # Running children can finish writing their reports before surfacing the first failure.
+        checks.raise_failure()
+        raise
     print(f"Verified {total} non-hardware cases across {len(PROJECTS)} test projects.", flush=True)
 
 

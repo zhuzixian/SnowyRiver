@@ -16,6 +16,9 @@ public abstract class RetryModbusTcpClientBase(
     private ValidatingModbusTcpStream? _responseStream;
     private Func<CancellationToken, Task>? _refreshTransport;
 
+    internal Func<TcpClient, IPEndPoint, CancellationToken, ValueTask> ConnectSocketAsync { get; init; } =
+        static (client, endpoint, token) => client.ConnectAsync(endpoint, token);
+
     private protected override bool InterruptTransportOnClose => true;
 
     private protected override bool DelayReconnectUntilRetry => true;
@@ -230,7 +233,7 @@ public abstract class RetryModbusTcpClientBase(
 
         try
         {
-            await newClient.ConnectAsync(remoteEndpoint, token).AsTask().WaitAsync(timeout, token).ConfigureAwait(false);
+            await ConnectSocketAsync(newClient, remoteEndpoint, token).AsTask().WaitAsync(timeout, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             ThrowIfReconnectCanceled();
             if (ioTimeouts is { } timeouts)

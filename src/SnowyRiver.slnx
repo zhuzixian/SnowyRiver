@@ -122,6 +122,9 @@
   <Folder Name="/Tests/LocalStorage/">
     <Project Path="Tests/LocalStorage/SnowyRiver.LocalStorage.Tests/SnowyRiver.LocalStorage.Tests.csproj" />
   </Folder>
+  <Folder Name="/Tests/OpenCv/">
+    <Project Path="Tests/OpenCv/SnowyRiver.OpenCvSharp.Extensions.Tests/SnowyRiver.OpenCvSharp.Extensions.Tests.csproj" />
+  </Folder>
   <Folder Name="/Tests/Reflection/">
     <Project Path="Tests/Reflection/SnowyRiver.Reflection.Tests/SnowyRiver.Reflection.Tests.csproj" />
   </Folder>

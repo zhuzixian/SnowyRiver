@@ -1,0 +1,132 @@
+name: Windows regression integrity faults
+
+on:
+  push:
+    branches: [codex/windows-regression-integrity-faults]
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_VERSION: '11.0.x'
+  BUILD_CONFIGURATION: Release
+
+jobs:
+  regression:
+    name: regression-${{ matrix.mode }}
+    runs-on: windows-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [empty, missing, partial, hang]
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Inject the full regression fault
+        working-directory: .
+        env:
+          INTEGRITY_FAULT: ${{ matrix.mode }}
+        run: python -B .github/scripts/inject-test-integrity-fault.py
+      - name: Restore and build
+        if: steps.existing-verification.outputs.run-id == ''
+        run: |
+          $version = @()
+          if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
+          dotnet restore SnowyRiver.slnx @version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-restore @version
+          exit $LASTEXITCODE
+      - name: Run the non-hardware regression suite
+        id: test-regression
+        if: steps.existing-verification.outputs.run-id == ''
+        timeout-minutes: 12
+        run: |
+          $version = @()
+          if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
+          dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware' --logger 'trx;LogFilePrefix=non-hardware' --settings ../.github/test-regression.runsettings @version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B ../.github/scripts/verify-regression-results.py .
+          exit $LASTEXITCODE
+      - name: Upload full regression TRX reports on failure
+        if: failure() && steps.test-regression.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: non-hardware-regression-trx-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: src/**/TestResults/**/non-hardware*.trx
+
+  dial:
+    name: modbus-dial-${{ matrix.mode }}
+    runs-on: windows-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [dial-refusal, repeat]
+    defaults:
+      run:
+        working-directory: src
+    env:
+      MODBUS_PROJECT: Tests/IO/Modbus/SnowyRiver.IO.Modbus.FluentModbus.Tests/SnowyRiver.IO.Modbus.FluentModbus.Tests.csproj
+      INTEGRITY_FAULT: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Substitute a connection refusal for dial cancellation
+        if: matrix.mode == 'dial-refusal'
+        working-directory: .
+        run: python -B .github/scripts/inject-test-integrity-fault.py
+      - name: Build Modbus tests
+        run: dotnet build $env:MODBUS_PROJECT --configuration Release
+      - name: Check dial cancellation for both protocols
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'modbus-dial-results'
+          $rounds = if ($env:INTEGRITY_FAULT -eq 'repeat') { 3 } else { 1 }
+          for ($iteration = 1; $iteration -le $rounds; $iteration++) {
+            $output = dotnet test $env:MODBUS_PROJECT --configuration Release --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'FullyQualifiedName~OutageHonorsRetryBudgetAndStopsOnCancellation' --settings ../.github/test-regression.runsettings --logger "trx;LogFileName=round-$iteration.trx" --results-directory $results
+            $code = $LASTEXITCODE
+            $output | Write-Host
+            if ($env:INTEGRITY_FAULT -eq 'dial-refusal') {
+              if ($code -eq 0 -or ($output -join "`n") -notmatch 'Failed:\s*4, Passed:\s*8, Skipped:\s*0, Total:\s*12') {
+                throw 'Expected all four in-flight-dial cases to reject the injected refusal.'
+              }
+              Write-Host 'DIAL_REFUSAL_REJECTED 4 cancellation cases'
+            } else {
+              if ($code -ne 0 -or ($output -join "`n") -notmatch 'Failed:\s*0, Passed:\s*12, Skipped:\s*0, Total:\s*12') {
+                throw "Unexpected outage regression totals in round $iteration."
+              }
+              Write-Host "DIAL_ROUND $iteration 12 cases passed"
+            }
+          }
+          exit 0
+      - name: Upload Modbus dial reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: modbus-dial-${{ matrix.mode }}
+          path: ${{ runner.temp }}/modbus-dial-results/*.trx
+          if-no-files-found: error
+
+  isolation:
+    name: isolation-failure-dispatch
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify no new dispatch after the first failure
+        run: python -B .github/scripts/probe-isolation-dispatch.py

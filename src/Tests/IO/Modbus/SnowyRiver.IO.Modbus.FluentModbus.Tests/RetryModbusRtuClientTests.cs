@@ -10,6 +10,30 @@ namespace SnowyRiver.IO.Modbus.FluentModbus.Tests;
 
 public class RetryModbusRtuClientTests
 {
+    [Fact]
+    public async Task SerialRtuWriteCancellationAfterDispatchReportsAnUnknownOutcome()
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        using var transport = new ModbusRtuClient();
+        var port = new WithheldRtuReplyPort();
+        var client = new RetryModbusRtuClient(new ModbusRtuClientOptions(), Policy.Handle<IOException>().RetryAsync(0), transport);
+        client.Initialize(port, ModbusEndianness.LittleEndian);
+        try
+        {
+            var write = client.WriteSingleRegisterAsync(1, 12, (ushort)42, cancellation.Token);
+            await port.Dispatched.Task.WaitAsync(deadline.Token);
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAsync<ModbusWriteOutcomeUnknownException>(() => write.WaitAsync(deadline.Token));
+        }
+        finally
+        {
+            await cancellation.CancelAsync();
+            client.Close();
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -88,7 +112,7 @@ public class RetryModbusRtuClientTests
         {
             Timeout = hasOperationTimeout ? TimeSpan.FromMinutes(1) : Timeout.InfiniteTimeSpan
         };
-        var client = new RetryModbusRtuClient(options, policy, transport);
+        var client = new RetryModbusRtuClient(options, policy, transport) { CallbackRetryPolicy = policy };
 
         var operation = client.ExecuteAsync(async token =>
         {
@@ -108,9 +132,12 @@ public class RetryModbusRtuClientTests
         using var transport = new ModbusRtuClient();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var policy = Policy.Handle<TimeoutException>().RetryAsync(1);
         var client = new RetryModbusRtuClient(
-            new ModbusRtuClientOptions { Timeout = TimeSpan.FromMilliseconds(100) },
-            Policy.Handle<TimeoutException>().RetryAsync(1), transport);
+            new ModbusRtuClientOptions { Timeout = TimeSpan.FromMilliseconds(100) }, policy, transport)
+        {
+            CallbackRetryPolicy = policy
+        };
         var attempts = 0;
 
         var result = await client.ExecuteAsync(async (_, token) =>
@@ -1440,7 +1467,7 @@ public class RetryModbusRtuClientTests
             if (reconnectAlreadyStarted) PauseRetry();
             client.Initialize(port, ModbusEndianness.LittleEndian);
         });
-        client = new RetryModbusRtuClient(new ModbusRtuClientOptions(), policy, transport);
+        client = new RetryModbusRtuClient(new ModbusRtuClientOptions(), policy, transport) { CallbackRetryPolicy = policy };
         client.Initialize(port, ModbusEndianness.LittleEndian);
 
         var pending = Task.Run(() => client.ExecuteAsync(_ =>
@@ -1495,6 +1522,29 @@ public class RetryModbusRtuClientTests
         public Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) => throw new NotSupportedException();
         public void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token) => throw new NotSupportedException();
+    }
+
+    private sealed class WithheldRtuReplyPort : IModbusRtuSerialPort
+    {
+        public TaskCompletionSource Dispatched { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string PortName => "Test";
+        public bool IsOpen { get; private set; }
+        public void Open() => IsOpen = true;
+        public void Close() => IsOpen = false;
+        public int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return 0;
+        }
+
+        public Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token)
+        {
+            Dispatched.SetResult();
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class TrackingSerialPort(string portName, bool failOpen = false)

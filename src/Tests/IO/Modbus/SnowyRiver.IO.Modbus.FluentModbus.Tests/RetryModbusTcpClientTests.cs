@@ -120,6 +120,155 @@ public class RetryModbusTcpClientTests
     }
 
     [Fact]
+    public async Task RawCallbackDoesNotResendAWriteWhenTheResponseTimesOut()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var transport = new ModbusTcpClient();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var token = deadline.Token;
+        var reconnects = 0;
+        var policy = ModbusRetryPolicies.CreateWithReconnect(1, _ => TimeSpan.Zero, () => reconnects++);
+        var options = new ModbusTcpClientOptions
+        {
+            RemoteEndpoint = listener.LocalEndpoint.ToString(),
+            Timeout = TimeSpan.FromMilliseconds(300)
+        };
+        var client = new RetryModbusTcpClient(options, policy, transport);
+        client.Connect();
+        try
+        {
+            using var peer = await listener.AcceptTcpClientAsync(token);
+            var sent = client.ExecuteAsync(ct => transport.WriteSingleRegisterAsync(1, 12, (ushort)42, ct),
+                cancellationToken: token);
+            var request = new byte[12];
+            await peer.GetStream().ReadExactlyAsync(request, token);
+            Assert.Equal((byte)ModbusFunctionCode.WriteSingleRegister, request[7]);
+
+            await Assert.ThrowsAsync<TimeoutException>(() => sent.WaitAsync(token));
+            Assert.Equal(0, reconnects);
+            Assert.Equal(0, peer.Available);
+        }
+        finally
+        {
+            client.Close();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CloseCancelsACooperativeCallbackAndTheClientCanReconnect(bool useRtuOverTcp)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var (client, transport) = CreateClient(
+            new ModbusTcpClientOptions { RemoteEndpoint = listener.LocalEndpoint.ToString() }, useRtuOverTcp);
+        using var transportLifetime = transport;
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var token = caller.Token;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Connect();
+        using var firstPeer = await listener.AcceptTcpClientAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+        var callback = client.ExecuteAsync(ct =>
+        {
+            started.SetResult();
+            return Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }, cancellationToken: token);
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            await Task.Run(client.Close, token).WaitAsync(TimeSpan.FromSeconds(5), token);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => callback);
+            Assert.False(client.IsConnected);
+
+            client.Connect();
+            using var secondPeer = await listener.AcceptTcpClientAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            var stream = secondPeer.GetStream();
+            var write = client.WriteSingleRegisterAsync(1, 12, (ushort)42, token);
+            var frame = new byte[useRtuOverTcp ? 8 : 12];
+            await stream.ReadExactlyAsync(frame, token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            await stream.WriteAsync(frame, token);
+            await write.WaitAsync(TimeSpan.FromSeconds(5), token);
+        }
+        finally
+        {
+            await caller.CancelAsync();
+            client.Close();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CallerCancellationDistinguishesQueuedWritesFromDispatchedWrites(bool useRtuOverTcp)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var (client, transport) = CreateClient(
+            new ModbusTcpClientOptions { RemoteEndpoint = listener.LocalEndpoint.ToString() }, useRtuOverTcp);
+        using var transportLifetime = transport;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+
+        client.Connect();
+        try
+        {
+            using var peer = await listener.AcceptTcpClientAsync(token);
+            var stream = peer.GetStream();
+            using var inFlightCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var inFlight = client.WriteSingleRegisterAsync(1, 12, (ushort)42, inFlightCancel.Token);
+            var frame = new byte[useRtuOverTcp ? 8 : 12];
+            await stream.ReadExactlyAsync(frame, token);
+
+            using var queuedCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var queued = client.WriteSingleRegisterAsync(1, 13, (ushort)43, queuedCancel.Token);
+            await queuedCancel.CancelAsync();
+            var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued.WaitAsync(token));
+            Assert.Equal(queuedCancel.Token, canceled.CancellationToken);
+
+            await inFlightCancel.CancelAsync();
+            await Assert.ThrowsAsync<ModbusWriteOutcomeUnknownException>(() => inFlight.WaitAsync(token));
+            Assert.Equal(0, peer.Available);
+        }
+        finally
+        {
+            client.Close();
+        }
+    }
+
+    [Theory]
+    [InlineData("read")]
+    [InlineData("connect")]
+    [InlineData("close")]
+    public async Task CallbackRejectsReentryAndReleasesItsLocks(string operation)
+    {
+        using var transport = new ModbusTcpClient();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        var token = deadline.Token;
+        var options = new ModbusTcpClientOptions { RemoteEndpoint = "127.0.0.1" };
+        var client = new RetryModbusTcpClient(options, Policy.Handle<IOException>().RetryAsync(0), transport);
+        var attempt = Task.Run(() => client.ExecuteAsync(async ct =>
+        {
+            await Task.Yield();
+            switch (operation)
+            {
+                case "connect": client.Connect(); break;
+                case "close": client.Close(); break;
+                default: await client.ReadHoldingRegistersAsync(1, 12, 1, ct); break;
+            }
+        }, cancellationToken: token), token);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => attempt.WaitAsync(token));
+        Assert.Contains("same client", failure.Message);
+        await client.ExecuteAsync(_ => Task.CompletedTask, cancellationToken: token);
+        client.Close();
+    }
+
+    [Fact]
     public async Task RtuOverTcpCanStillSendARequestAfterAConnectionAttemptFails()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

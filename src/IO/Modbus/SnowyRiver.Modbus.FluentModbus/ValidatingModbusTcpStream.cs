@@ -26,6 +26,7 @@ internal sealed class ValidatingModbusTcpStream(Socket socket, NetworkStream tra
     private uint? _expectedWriteEcho;
 
     public bool AmbiguousRtuWriteException { get; private set; }
+    internal Action? OnSend { get; set; }
 
     public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
 
@@ -51,6 +52,7 @@ internal sealed class ValidatingModbusTcpStream(Socket socket, NetworkStream tra
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         TrackRequest(buffer);
+        OnSend?.Invoke();
         transport.Write(buffer);
     }
 
@@ -59,8 +61,13 @@ internal sealed class ValidatingModbusTcpStream(Socket socket, NetworkStream tra
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         TrackRequest(buffer.Span);
-        return _useSendPackets ? SendRtuRequestAsync(buffer, cancellationToken) : transport.WriteAsync(buffer, cancellationToken);
+        if (_useSendPackets) return SendRtuRequestAsync(buffer, cancellationToken);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        OnSend?.Invoke();
+        return transport.WriteAsync(buffer, cancellationToken);
     }
 
     private async ValueTask SendRtuRequestAsync(ReadOnlyMemory<byte> request, CancellationToken token)
@@ -71,6 +78,8 @@ internal sealed class ValidatingModbusTcpStream(Socket socket, NetworkStream tra
         using var send = new SocketAsyncEventArgs { SendPacketsElements = [new SendPacketsElement(request, true)] };
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         send.Completed += (_, _) => completed.SetResult();
+        token.ThrowIfCancellationRequested();
+        OnSend?.Invoke();
         if (socket.SendPacketsAsync(send))
         {
             // A canceled, potentially partial send must retire this socket. Wait for completion before releasing its buffer.

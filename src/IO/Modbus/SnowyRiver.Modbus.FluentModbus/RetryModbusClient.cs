@@ -66,6 +66,7 @@ public abstract class RetryModbusClient(
     private readonly AsyncLock _requestOrder = new();
     private readonly object _connectionGate = new();
     private readonly AsyncLocal<ModbusRetryPolicies.RequestContext?> _retryContext = new();
+    private readonly AsyncLocal<CallbackScope?> _callbackScope = new();
     private ConnectionScope _connection = new();
     private bool _connectionWasClosed;
     private int _pendingTransportCloses;
@@ -75,7 +76,7 @@ public abstract class RetryModbusClient(
     private protected virtual bool DelayReconnectUntilRetry => false;
 
     private protected virtual Task<TResult> ExecuteTransportAsync<TResult>(
-        Func<CancellationToken, Task<TResult>> operation, CancellationToken token) => operation(token);
+        Func<CancellationToken, Task<TResult>> operation, CancellationToken token, Action? onSend) => operation(token);
 
     protected void ThrowIfReconnectCanceled() => _retryContext.Value?.ThrowIfCancellationRequested();
 
@@ -105,6 +106,7 @@ public abstract class RetryModbusClient(
 
     protected void CloseConnection(Action closeTransport)
     {
+        ThrowIfInsideCallback();
         var interruptTransport = InterruptTransportOnClose;
         if (interruptTransport)
         {
@@ -172,6 +174,22 @@ public abstract class RetryModbusClient(
     /// <summary>Optional retry policy for writes that the caller has verified can be repeated safely.</summary>
     public AsyncRetryPolicy? WriteRetryPolicy { get; init; }
 
+    /// <summary>Optional retry policy for raw callbacks that the caller has verified can be repeated safely.</summary>
+    public AsyncRetryPolicy? CallbackRetryPolicy { get; init; }
+
+    protected void ThrowIfInsideCallback()
+    {
+        if (_callbackScope.Value is { IsActive: true })
+            throw new InvalidOperationException("A Modbus callback cannot invoke operations on the same client.");
+    }
+
+    private protected IDisposable EnterCallback()
+    {
+        var scope = new CallbackScope(_callbackScope);
+        _callbackScope.Value = scope;
+        return scope;
+    }
+
     public Task ExecuteAsync(Func<CancellationToken, Task> action, 
         bool isUpdateLastAccessTime = false,
         CancellationToken cancellationToken = default)
@@ -180,14 +198,14 @@ public abstract class RetryModbusClient(
         {
             await action(ct).ConfigureAwait(false);
             return null;
-        }, retryPolicy, isUpdateLastAccessTime, cancellationToken);
+        }, CallbackRetryPolicy, isUpdateLastAccessTime, cancellationToken);
     }
 
     protected Task<TResult> ExecuteAsync<TResult>(Func<CancellationToken, Task<TResult>> task,
         bool isUpdateLastAccessTime = true,
         CancellationToken cancellationToken = default)
     {
-        return ExecuteCoreAsync(task, retryPolicy, isUpdateLastAccessTime, cancellationToken);
+        return ExecuteCoreAsync(task, CallbackRetryPolicy, isUpdateLastAccessTime, cancellationToken);
     }
 
     private Task<TResult> ExecuteReadAsync<TResult>(Func<CancellationToken, Task<TResult>> task,
@@ -222,8 +240,11 @@ public abstract class RetryModbusClient(
         CancellationToken callerToken,
         RequestKind kind = RequestKind.Callback)
     {
+        ThrowIfInsideCallback();
         using var requestCancellation = LinkConnectionCancellation(callerToken, out var connectionToken, out var canRetry);
         var cancellationToken = requestCancellation.Token;
+        var writeMayHaveBeenSent = false;
+        Action? onSend = kind == RequestKind.Write ? () => writeMayHaveBeenSent = true : null;
         try
         {
             // Connection callbacks can take the transport lock between attempts.
@@ -240,6 +261,11 @@ public abstract class RetryModbusClient(
                 return ExecuteOnceAsync(token);
             }, context, cancellationToken).ConfigureAwait(false);
         }
+        catch (Exception ex) when (writeMayHaveBeenSent && cancellationToken.IsCancellationRequested &&
+            (ex is OperationCanceledException || ModbusRetryPolicies.IsRetryableTransportException(ex)))
+        {
+            throw new ModbusWriteOutcomeUnknownException(ex);
+        }
         catch (OperationCanceledException ex) when (callerToken.IsCancellationRequested && ex.CancellationToken != callerToken)
         {
             throw new OperationCanceledException(ex.Message, ex.InnerException, callerToken);
@@ -254,7 +280,6 @@ public abstract class RetryModbusClient(
             await WaitingMinAccessIntervalTimeAsync(cancellationToken).ConfigureAwait(false);
 
             var timeout = timeoutProvider.Timeout;
-            var interruptTransport = InterruptTransportOnClose && kind != RequestKind.Callback;
             using var timeoutSource = timeout > TimeSpan.Zero
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
                 : null;
@@ -262,16 +287,12 @@ public abstract class RetryModbusClient(
 
             try
             {
-                var attemptToken = timeoutSource?.Token ?? (interruptTransport ? cancellationToken : callerToken);
-                return kind == RequestKind.Callback
-                    ? await task(attemptToken).ConfigureAwait(false)
-                    : await ExecuteTransportAsync(task, attemptToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (interruptTransport && kind == RequestKind.Write &&
-                connectionToken.IsCancellationRequested && !callerToken.IsCancellationRequested &&
-                (ex is OperationCanceledException || ModbusRetryPolicies.IsRetryableTransportException(ex)))
-            {
-                throw new ModbusWriteOutcomeUnknownException(ex);
+                var attemptToken = timeoutSource?.Token ?? (InterruptTransportOnClose ? cancellationToken : callerToken);
+                if (kind != RequestKind.Callback)
+                    return await ExecuteTransportAsync(task, attemptToken, onSend).ConfigureAwait(false);
+
+                using var callback = EnterCallback();
+                return await task(attemptToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex) when (
                 timeoutSource is { IsCancellationRequested: true } && !cancellationToken.IsCancellationRequested)
@@ -291,6 +312,19 @@ public abstract class RetryModbusClient(
                     SetLastAccessTime(DateTime.Now, TimeSpan.Zero);
                 }
             }
+        }
+    }
+
+    private sealed class CallbackScope(AsyncLocal<CallbackScope?> ambient) : IDisposable
+    {
+        private volatile bool _isActive = true;
+        public bool IsActive => _isActive;
+
+        public void Dispose()
+        {
+            // Tasks started by a callback can still carry its captured context after the callback returns.
+            _isActive = false;
+            ambient.Value = null;
         }
     }
 

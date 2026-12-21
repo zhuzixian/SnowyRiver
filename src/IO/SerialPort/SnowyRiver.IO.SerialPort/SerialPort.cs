@@ -10,6 +10,7 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     private const string ClosingMessage = "The serial port is closing.";
     private SerialByteReader? _lineByteReader;
     private SerialLineReader? _lineReader; // 读行计数、缓冲区和解码器由 _ioLock 保护。
+    private int _bufferedInputCount;
 
     private int _initialAsyncReadTimeoutMs;
     private int _initialAsyncWriteTimeoutMs;
@@ -80,6 +81,8 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
 
     private int AsyncReadTimeoutMs => _readTimeoutOverridden ? ReadTimeout : _initialAsyncReadTimeoutMs;
     private int AsyncWriteTimeoutMs => _writeTimeoutOverridden ? base.WriteTimeout : _initialAsyncWriteTimeoutMs;
+
+    public new int BytesToRead => base.BytesToRead + Volatile.Read(ref _bufferedInputCount);
 
     /// <summary>
     /// Maximum decoded line length, excluding the delimiter. Null disables the limit.
@@ -183,7 +186,10 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
             await WaitForIoAsync(operationToken).ConfigureAwait(false);
             try
             {
+                ThrowIfConnectionChanged(connectionVersion);
                 operationToken.ThrowIfCancellationRequested();
+                var buffered = ReadBufferedBytes(buffer.AsSpan(offset, count));
+                if (buffered > 0) return buffered;
                 var availableBytes = await WaitForAvailableBytesAsync(1, connectionVersion, operationToken).ConfigureAwait(false);
                 var waitForMoreBytes = availableBytes < count;
                 if (waitForMoreBytes)
@@ -201,16 +207,15 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
 
                 cancellationToken.ThrowIfCancellationRequested();
                 ThrowIfCloseRequested();
-                var readCount = Math.Min(waitForMoreBytes ? BytesToRead : availableBytes, count);
+                var readCount = Math.Min(waitForMoreBytes ? base.BytesToRead : availableBytes, count);
                 if (readCount <= 0) throw new TimeoutException(ReadTimeoutMessage);
 
                 // BytesToRead 包含 SerialPort 的内部缓冲，按同一来源读取当前可用字节。
-                _lineReader?.Reset();
                 return base.Read(buffer, offset, readCount);
             }
             finally
             {
-                _ioLock.Release();
+                ReleaseReadLock();
             }
         }
         catch (Exception ex) when (ex is (OperationCanceledException or IOException) &&
@@ -235,12 +240,11 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
             {
                 ThrowIfConnectionChanged(connectionVersion);
                 _lineByteReader?.ResetAvailableBytes();
-                var reader = _lineReader ??= new SerialLineReader(ReadLineByteAsync);
-                return await reader.ReadAsync(Encoding, NewLine, operationToken, maxLength: MaxLineLength).ConfigureAwait(false);
+                return await LineReader.ReadAsync(Encoding, NewLine, operationToken, maxLength: MaxLineLength).ConfigureAwait(false);
             }
             finally
             {
-                _ioLock.Release();
+                ReleaseReadLock();
             }
         }
         catch (Exception ex) when (ex is (OperationCanceledException or IOException) &&
@@ -256,23 +260,42 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     /// [线程安全] 读取指定数量的字节到缓冲区，与异步读写操作互斥。
     /// </summary>
     public new int Read(byte[] buffer, int offset, int count)
-        => ReadInterruptibly(() => base.Read(buffer, offset, count));
+    {
+        ValidateBufferRange(buffer, offset, count);
+        return ReadInterruptibly(() =>
+        {
+            var buffered = ReadBufferedBytes(buffer.AsSpan(offset, count));
+            return buffered > 0 ? buffered : base.Read(buffer, offset, count);
+        });
+    }
 
     /// <summary>
     /// [线程安全] 读取指定数量的字符到缓冲区，与异步读写操作互斥。
     /// </summary>
     public new int Read(char[] buffer, int offset, int count)
-        => ReadInterruptibly(() => base.Read(buffer, offset, count));
+    {
+        ValidateBufferRange(buffer, offset, count);
+        return ReadCharacters(buffer.AsSpan(offset, count));
+    }
 
     /// <summary>
     /// [线程安全] 读取一个字节，与异步读写操作互斥。
     /// </summary>
-    public new int ReadByte() => ReadInterruptibly(base.ReadByte);
+    public new int ReadByte() => ReadInterruptibly(() =>
+    {
+        Span<byte> buffer = stackalloc byte[1];
+        return ReadBufferedBytes(buffer) > 0 ? buffer[0] : base.ReadByte();
+    });
 
     /// <summary>
     /// [线程安全] 读取一个字符，与异步读写操作互斥。
     /// </summary>
-    public new int ReadChar() => ReadInterruptibly(base.ReadChar);
+    public new int ReadChar()
+    {
+        Span<char> buffer = stackalloc char[1];
+        ReadCharacters(buffer);
+        return buffer[0];
+    }
 
     /// <summary>
     /// [线程安全] 读取当前缓冲区中所有可用的数据，与异步读写操作互斥。
@@ -282,12 +305,17 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
         WaitForConnectionIo();
         try
         {
-            _lineReader?.Reset();
-            return base.ReadExisting();
+            ThrowIfClosed();
+            var available = GetAvailableBytes();
+            return LineReader.ReadExisting(Encoding, () =>
+            {
+                available--;
+                return ReadLineByte();
+            }, () => available > 0);
         }
         finally
         {
-            _ioLock.Release();
+            ReleaseReadLock();
         }
     }
 
@@ -321,13 +349,12 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
                     return base.ReadByte();
                 });
             // The synchronous byte source waits on this thread and completes each ValueTask inline.
-            var reader = _lineReader ??= new SerialLineReader(ReadLineByteAsync);
-            return reader.ReadAsync(Encoding, value, CancellationToken.None, byteReader.ReadByteAsync, MaxLineLength)
+            return LineReader.ReadAsync(Encoding, value, CancellationToken.None, byteReader.ReadByteAsync, MaxLineLength)
                 .GetAwaiter().GetResult();
         }
         finally
         {
-            _ioLock.Release();
+            ReleaseReadLock();
         }
     }
 
@@ -377,6 +404,7 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
         {
             base.DiscardInBuffer();
             _lineReader?.Reset();
+            Volatile.Write(ref _bufferedInputCount, 0);
         }
         finally
         {
@@ -442,12 +470,46 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
         base.Close();
     }
 
+    private SerialLineReader LineReader => _lineReader ??= new SerialLineReader(ReadLineByteAsync);
+
+    private int ReadBufferedBytes(Span<byte> destination)
+    {
+        if (destination.IsEmpty || _lineReader is null) return 0;
+        _lineReader.PrepareByteRead();
+        return _lineReader.ReadBufferedBytes(destination);
+    }
+
+    private int ReadCharacters(Span<char> destination)
+    {
+        WaitForConnectionIo();
+        try
+        {
+            ThrowIfClosed();
+            var timeout = ReadTimeout;
+            var deadline = timeout == InfiniteTimeout ? long.MaxValue : Environment.TickCount64 + timeout;
+            return LineReader.ReadCharacters(Encoding, destination, () =>
+            {
+                WaitForAvailableBytes(deadline);
+                return ReadLineByte();
+            }, () => GetAvailableBytes() > 0);
+        }
+        finally
+        {
+            ReleaseReadLock();
+        }
+    }
+
+    private void ReleaseReadLock()
+    {
+        Volatile.Write(ref _bufferedInputCount, _lineReader?.BufferedByteCount ?? 0);
+        _ioLock.Release();
+    }
+
     private int ReadInterruptibly(Func<int> read)
     {
         WaitForConnectionIo();
         try
         {
-            _lineReader?.Reset();
             var timeout = ReadTimeout;
             var deadline = timeout == InfiniteTimeout ? long.MaxValue : Environment.TickCount64 + timeout;
             while (true)
@@ -468,7 +530,7 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
         }
         finally
         {
-            _ioLock.Release();
+            ReleaseReadLock();
         }
     }
 
@@ -771,8 +833,13 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
 
     internal virtual int GetAvailableBytes()
     {
+        ThrowIfClosed();
+        return base.BytesToRead;
+    }
+
+    private void ThrowIfClosed()
+    {
         if (!IsOpen) throw new InvalidOperationException("Serial port is not open.");
-        return BytesToRead;
     }
 
     private static CancellationTokenSource? CreateTimeoutSource(int timeoutMilliseconds, CancellationToken cancellationToken)
@@ -943,6 +1010,7 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
             Interlocked.Increment(ref _connectionVersion);
             Volatile.Write(ref _closingThreadId, Environment.CurrentManagedThreadId);
             _lineReader?.Reset();
+            Volatile.Write(ref _bufferedInputCount, 0);
             var closedPortName = OperatingSystem.IsWindows() && IsOpen ? PortName : null;
             try
             {

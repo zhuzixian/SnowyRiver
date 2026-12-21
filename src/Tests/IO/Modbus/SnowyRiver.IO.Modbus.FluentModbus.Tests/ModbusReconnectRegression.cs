@@ -100,7 +100,10 @@ internal static class ModbusReconnectRegression
                         () => whileDisconnected.WaitAsync(TimeSpan.FromSeconds(1), token));
                 probe.Resume.TrySetResult();
 
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retrying.WaitAsync(token));
+                if (retryFunction == ModbusFunctionCode.WriteSingleRegister)
+                    await Assert.ThrowsAsync<ModbusWriteOutcomeUnknownException>(() => retrying.WaitAsync(token));
+                else
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retrying.WaitAsync(token));
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queuedWrite.WaitAsync(token));
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queuedRead.WaitAsync(token));
                 await freshWrite.WaitAsync(token);

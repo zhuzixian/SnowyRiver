@@ -24,4 +24,7 @@
     <ProjectReference Include="..\..\..\Commons\Serializer\SnowyRiver.Serializer\SnowyRiver.Serializer.csproj" />
     <Using Include="Xunit" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../TestIsolation.cs" Link="TestIsolation.cs" />
+  </ItemGroup>
 </Project>

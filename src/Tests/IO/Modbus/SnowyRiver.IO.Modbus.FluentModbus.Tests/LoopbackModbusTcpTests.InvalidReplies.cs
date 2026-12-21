@@ -35,8 +35,9 @@ public partial class LoopbackModbusTcpTests
         var token = deadline.Token;
         using var connections = new LoopbackConnections();
         var reconnects = 0;
-        var (client, ownedTransport) = CreatePartialReplyClient(connections, rtuOverTcp, FragmentTimeoutMs,
-            Timeout.InfiniteTimeSpan, () => reconnects++);
+        var initialReadTimeout = rtuOverTcp ? FragmentTimeoutMs : Timeout.Infinite;
+        var (client, ownedTransport) = CreatePartialReplyClient(connections, rtuOverTcp, initialReadTimeout,
+            Timeout.InfiniteTimeSpan, () => reconnects++, reconnectReadTimeout: Timeout.Infinite);
         using var transport = ownedTransport;
 
         try
@@ -126,7 +127,7 @@ public partial class LoopbackModbusTcpTests
         var token = deadline.Token;
         using var connections = new LoopbackConnections();
         var reconnects = 0;
-        var (client, ownedTransport) = CreatePartialReplyClient(connections, rtuOverTcp, FragmentTimeoutMs,
+        var (client, ownedTransport) = CreatePartialReplyClient(connections, rtuOverTcp, Timeout.Infinite,
             Timeout.InfiniteTimeSpan, () => reconnects++);
         using var transport = ownedTransport;
 

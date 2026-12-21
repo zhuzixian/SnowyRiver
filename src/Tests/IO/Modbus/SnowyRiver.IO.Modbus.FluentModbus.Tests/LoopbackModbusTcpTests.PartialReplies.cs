@@ -196,24 +196,31 @@ public partial class LoopbackModbusTcpTests
     }
 
     private static (RetryModbusTcpClientBase Client, IDisposable Transport) CreatePartialReplyClient(
-        LoopbackConnections connections, bool rtuOverTcp, int readTimeout, TimeSpan operationTimeout, Action onReconnect)
+        LoopbackConnections connections, bool rtuOverTcp, int readTimeout, TimeSpan operationTimeout, Action onReconnect,
+        int? reconnectReadTimeout = null)
     {
         var options = CreateOptions(connections);
         options.Timeout = operationTimeout;
         RetryModbusTcpClientBase client = null!;
+        Action? configureReconnect = null;
         var policy = ModbusRetryPolicies.CreateWithReconnect(1, _ => TimeSpan.Zero, () =>
         {
             onReconnect();
+            configureReconnect?.Invoke();
             client.Connect();
         });
         if (rtuOverTcp)
         {
             var transport = new ModbusRtuOverTcpClient { ReadTimeout = readTimeout };
+            if (reconnectReadTimeout is { } timeout)
+                configureReconnect = () => transport.ReadTimeout = timeout;
             client = new RetryModbusRtuOverTcpClient(options, policy, transport);
             return (client, transport);
         }
 
         var tcpTransport = new ModbusTcpClient { ReadTimeout = readTimeout };
+        if (reconnectReadTimeout is { } tcpTimeout)
+            configureReconnect = () => tcpTransport.ReadTimeout = tcpTimeout;
         client = new RetryModbusTcpClient(options, policy, tcpTransport);
         return (client, tcpTransport);
     }

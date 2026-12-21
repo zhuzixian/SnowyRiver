@@ -55,7 +55,21 @@ public class ExcelToPdfTests
     [Fact]
     public void Convert_SimpleXlsx_To_Pdf()
     {
-        var converter = new DocumentConverter();
-        converter.Convert("Asserts/1.xlsx", "1.pdf");
+        var source = Path.Combine(AppContext.BaseDirectory, "Asserts", "1.xlsx");
+        var directory = Directory.CreateTempSubdirectory("SnowyRiver.ExcelToPdf.Tests-");
+        var destination = Path.Combine(directory.FullName, "1.pdf");
+        try
+        {
+            new DocumentConverter().Convert(source, destination);
+
+            using var pdf = File.OpenRead(destination);
+            Span<byte> header = stackalloc byte[4];
+            pdf.ReadExactly(header);
+            Assert.True(header.SequenceEqual("%PDF"u8));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 }

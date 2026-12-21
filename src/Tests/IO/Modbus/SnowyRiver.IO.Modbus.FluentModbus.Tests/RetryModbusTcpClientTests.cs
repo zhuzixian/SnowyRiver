@@ -162,6 +162,7 @@ public class RetryModbusTcpClientTests
     [InlineData(true)]
     public async Task CloseCancelsCallbacksAndPendingRequestsAndTheClientCanReconnect(bool useRtuOverTcp)
     {
+        var timeline = new ModbusTestTimeline(useRtuOverTcp);
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var (client, transport) = CreateClient(
@@ -172,6 +173,7 @@ public class RetryModbusTcpClientTests
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.Connect();
         using var firstPeer = await listener.AcceptTcpClientAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+        timeline.Mark("fixture: initial connection accepted");
         var callback = client.ExecuteAsync(ct =>
         {
             started.SetResult();
@@ -180,34 +182,45 @@ public class RetryModbusTcpClientTests
         try
         {
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            timeline.Mark("client: close requested with callback pending");
             await Task.Run(client.Close, token).WaitAsync(TimeSpan.FromSeconds(5), token);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => callback);
+            timeline.Mark($"client: callback canceled and close returned, connected={client.IsConnected}");
             Assert.False(client.IsConnected);
 
+            timeline.Mark("client: reconnect started");
             client.Connect();
             using var secondPeer = await listener.AcceptTcpClientAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            timeline.Mark("fixture: reconnected socket accepted");
             var stream = secondPeer.GetStream();
             var write = client.WriteSingleRegisterAsync(1, 12, (ushort)42, token);
             var frame = new byte[useRtuOverTcp ? 8 : 12];
             await stream.ReadExactlyAsync(frame, token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            timeline.Mark("fixture: pending write received, acknowledgment withheld");
             var queued = client.WriteSingleRegisterAsync(1, 13, (ushort)43, token);
             Assert.False(queued.IsCompleted);
 
+            timeline.Mark("client: concurrent closes started with one write sent and one queued");
             await Task.WhenAll(Task.Run(client.Close, token), Task.Run(client.Close, token))
                 .WaitAsync(TimeSpan.FromSeconds(5), token);
+            timeline.Mark($"client: concurrent closes returned, connected={client.IsConnected}");
             await Assert.ThrowsAsync<ModbusWriteOutcomeUnknownException>(() => write.WaitAsync(TimeSpan.FromSeconds(5), token));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued.WaitAsync(TimeSpan.FromSeconds(5), token));
+            timeline.Mark("client: unconfirmed write and canceled queued write verified");
             Assert.False(client.IsConnected);
             Assert.Equal(0, secondPeer.Available);
 
             client.Connect();
             using var replacement = await listener.AcceptTcpClientAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            timeline.Mark("fixture: replacement connection accepted after concurrent closes");
             var replacementStream = replacement.GetStream();
             var fresh = client.WriteSingleRegisterAsync(1, 14, (ushort)44, token);
             await replacementStream.ReadExactlyAsync(frame, token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
             Assert.Equal(14, BinaryPrimitives.ReadUInt16BigEndian(frame.AsSpan(useRtuOverTcp ? 2 : 8)));
             await replacementStream.WriteAsync(frame, token);
+            timeline.Mark("fixture: fresh write acknowledgment sent");
             await fresh.WaitAsync(TimeSpan.FromSeconds(5), token);
+            timeline.Mark("client: fresh write acknowledged after reconnect");
         }
         finally
         {

@@ -19,6 +19,7 @@ public partial class LoopbackModbusTcpTests
     [InlineData(true)]
     public async Task ConcurrentCloseKeepsRequestsAndRepliesOnTheirOwnConnection(bool rtuOverTcp)
     {
+        var timeline = new ModbusTestTimeline(rtuOverTcp);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(rtuOverTcp ? 90 : 30));
         var token = deadline.Token;
@@ -53,7 +54,7 @@ public partial class LoopbackModbusTcpTests
             {
                 try
                 {
-                    var closeTime = await VerifyStressRound(client, connections, server, rtuPort, replies, round, token);
+                    var closeTime = await VerifyStressRound(client, connections, server, rtuPort, replies, timeline, round, token);
                     if (closeTime > slowestClose)
                         slowestClose = closeTime;
                 }
@@ -86,7 +87,7 @@ public partial class LoopbackModbusTcpTests
 
     private static async Task<TimeSpan> VerifyStressRound(RetryModbusTcpClientBase client,
         LoopbackConnections connections, ModbusServer server, RtuStreamPort? rtuPort,
-        StressReplyGate replies, int round, CancellationToken token)
+        StressReplyGate replies, ModbusTestTimeline timeline, int round, CancellationToken token)
     {
         var address = (ushort)(100 + round * 16);
         var disconnectPeer = round % 2 == 0;
@@ -109,6 +110,7 @@ public partial class LoopbackModbusTcpTests
         try
         {
             await blockedReply.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(2), token);
+            timeline.Mark($"fixture: round {round + 1} request received, response held");
             var queued = new Task[6];
             for (var index = 0; index < queued.Length; index += 2)
             {
@@ -126,6 +128,7 @@ public partial class LoopbackModbusTcpTests
                     rtuPort.DisconnectBeforeReply();
             }
 
+            timeline.Mark($"client: round {round + 1} close started, peer disconnected={disconnectPeer}");
             var elapsed = Stopwatch.StartNew();
             if (round % 8 < 2)
             {
@@ -137,8 +140,10 @@ public partial class LoopbackModbusTcpTests
                 await Task.Run(client.Close, token).WaitAsync(TimeSpan.FromSeconds(1), token);
             }
             elapsed.Stop();
+            timeline.Mark($"client: round {round + 1} close returned, connected={client.IsConnected}");
             Assert.False(client.IsConnected);
             client.Connect();
+            timeline.Mark($"client: round {round + 1} reconnected");
 
             var fresh = Enumerable.Range(0, 4).Select(async index =>
             {
@@ -150,8 +155,10 @@ public partial class LoopbackModbusTcpTests
             }).ToArray();
 
             // Allow the old handler to generate its response only after a replacement socket exists.
+            timeline.Mark($"fixture: round {round + 1} old response released");
             blockedReply.Resume.TrySetResult();
             await Task.WhenAll(fresh).WaitAsync(TimeSpan.FromSeconds(rtuPort is null ? 2 : 4), token);
+            timeline.Mark($"client: round {round + 1} fresh reads and writes completed");
 
             var failure = await Record.ExceptionAsync(() => active.WaitAsync(TimeSpan.FromSeconds(1), token));
             if (interruptWrite)

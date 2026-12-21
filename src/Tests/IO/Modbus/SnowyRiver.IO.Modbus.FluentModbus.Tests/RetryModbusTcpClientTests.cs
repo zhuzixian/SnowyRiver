@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using FluentModbus;
@@ -159,7 +160,7 @@ public class RetryModbusTcpClientTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task CloseCancelsACooperativeCallbackAndTheClientCanReconnect(bool useRtuOverTcp)
+    public async Task CloseCancelsCallbacksAndPendingRequestsAndTheClientCanReconnect(bool useRtuOverTcp)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -189,8 +190,24 @@ public class RetryModbusTcpClientTests
             var write = client.WriteSingleRegisterAsync(1, 12, (ushort)42, token);
             var frame = new byte[useRtuOverTcp ? 8 : 12];
             await stream.ReadExactlyAsync(frame, token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
-            await stream.WriteAsync(frame, token);
-            await write.WaitAsync(TimeSpan.FromSeconds(5), token);
+            var queued = client.WriteSingleRegisterAsync(1, 13, (ushort)43, token);
+            Assert.False(queued.IsCompleted);
+
+            await Task.WhenAll(Task.Run(client.Close, token), Task.Run(client.Close, token))
+                .WaitAsync(TimeSpan.FromSeconds(5), token);
+            await Assert.ThrowsAsync<ModbusWriteOutcomeUnknownException>(() => write.WaitAsync(TimeSpan.FromSeconds(5), token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued.WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.False(client.IsConnected);
+            Assert.Equal(0, secondPeer.Available);
+
+            client.Connect();
+            using var replacement = await listener.AcceptTcpClientAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            var replacementStream = replacement.GetStream();
+            var fresh = client.WriteSingleRegisterAsync(1, 14, (ushort)44, token);
+            await replacementStream.ReadExactlyAsync(frame, token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            Assert.Equal(14, BinaryPrimitives.ReadUInt16BigEndian(frame.AsSpan(useRtuOverTcp ? 2 : 8)));
+            await replacementStream.WriteAsync(frame, token);
+            await fresh.WaitAsync(TimeSpan.FromSeconds(5), token);
         }
         finally
         {

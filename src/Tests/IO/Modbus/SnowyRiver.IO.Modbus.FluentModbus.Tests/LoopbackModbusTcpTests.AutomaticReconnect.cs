@@ -165,7 +165,7 @@ public partial class LoopbackModbusTcpTests
             TestContext.Current.TestOutputHelper?.WriteLine(
                 $"sockets={connections.AcceptedCount}, auto reconnects={automaticReconnects}, frames={string.Join(", ", requests)}");
             client.Close();
-            server.Stop();
+            await StopLoopbackServerAsync(server, connections);
         }
     }
 }

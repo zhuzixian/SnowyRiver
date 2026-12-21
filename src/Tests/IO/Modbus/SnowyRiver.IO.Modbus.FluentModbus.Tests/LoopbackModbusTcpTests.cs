@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using FluentModbus;
@@ -31,7 +32,7 @@ public partial class LoopbackModbusTcpTests
         finally
         {
             replies.Release();
-            server.Stop();
+            await StopLoopbackServerAsync(server, connections);
         }
     }
 
@@ -44,9 +45,16 @@ public partial class LoopbackModbusTcpTests
         var port = new RtuStreamPort(connections);
         using var server = new ModbusRtuServer(ModbusReconnectRegression.Unit);
         using var transport = new ModbusRtuOverTcpClient { ReadTimeout = ReadTimeoutMs };
-        server.Start(port);
         try
         {
+            port.Open();
+            var previousRead = port.ReadAsync(new byte[1], 0, 1, deadline.Token);
+            Assert.False(previousRead.IsCompleted);
+            port.Close();
+            server.Start(port);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                previousRead.WaitAsync(TimeSpan.FromSeconds(2), deadline.Token));
+
             var options = CreateOptions(connections);
             await ModbusReconnectRegression.VerifyAsync(server, policy =>
                 new RetryModbusRtuOverTcpClient(options, policy, transport) { WriteRetryPolicy = policy },
@@ -55,8 +63,44 @@ public partial class LoopbackModbusTcpTests
         }
         finally
         {
-            server.Stop();
+            await StopLoopbackServerAsync(server, connections);
         }
+    }
+
+    private static async Task StopLoopbackServerAsync(ModbusServer server, LoopbackConnections connections)
+    {
+        if (server is not ModbusTcpServer tcpServer)
+        {
+            server.Stop();
+            return;
+        }
+
+        connections.Dispose();
+        var cleanup = Stopwatch.StartNew();
+        while (cleanup.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            // FluentModbus removes disconnected handlers under this lock. Stop enumerates
+            // without taking it, and can wait for a handler that needs it to finish a reply.
+            if (Monitor.TryEnter(tcpServer.Lock))
+            {
+                try
+                {
+                    if (tcpServer.ConnectionCount == 0)
+                    {
+                        tcpServer.Stop();
+                        return;
+                    }
+                }
+                finally
+                {
+                    Monitor.Exit(tcpServer.Lock);
+                }
+            }
+
+            await Task.Delay(25);
+        }
+
+        throw new TimeoutException("The Modbus TCP loopback server still had connection handlers during teardown.");
     }
 
     private static ModbusTcpClientOptions CreateOptions(LoopbackConnections connections) => new()
@@ -67,9 +111,11 @@ public partial class LoopbackModbusTcpTests
 
     private sealed class LoopbackConnections : ITcpClientProvider
     {
+        private readonly object _gate = new();
         private readonly TcpListener _listener;
+        private readonly List<TcpClient> _peers = [];
+        private bool _listening = true;
         private int _acceptedCount;
-        private TcpClient? _latestPeer;
 
         public LoopbackConnections(int port = 0)
         {
@@ -87,19 +133,48 @@ public partial class LoopbackModbusTcpTests
         public async Task<TcpClient> AcceptTcpClientAsync(CancellationToken token)
         {
             var peer = await _listener.AcceptTcpClientAsync(token);
-            Volatile.Write(ref _latestPeer, peer);
-            Interlocked.Increment(ref _acceptedCount);
-            return peer;
+            lock (_gate)
+            {
+                if (_listening)
+                {
+                    _peers.Add(peer);
+                    Interlocked.Increment(ref _acceptedCount);
+                    return peer;
+                }
+            }
+
+            peer.Dispose();
+            throw new ObjectDisposedException(nameof(LoopbackConnections));
         }
 
         public void ShutdownLatestPeer()
         {
-            var peer = Volatile.Read(ref _latestPeer) ?? throw new InvalidOperationException("No peer has connected.");
+            TcpClient peer;
+            lock (_gate)
+                peer = _peers.Count > 0 ? _peers[^1] : throw new InvalidOperationException("No peer has connected.");
             peer.Client.Shutdown(SocketShutdown.Both);
         }
 
-        public void StopListening() => _listener.Stop();
-        public void Dispose() => StopListening();
+        public void StopListening()
+        {
+            lock (_gate)
+            {
+                if (!_listening) return;
+                _listening = false;
+                _listener.Stop();
+            }
+        }
+
+        public void Dispose()
+        {
+            StopListening();
+            lock (_gate)
+            {
+                foreach (var peer in _peers)
+                    peer.Dispose();
+                _peers.Clear();
+            }
+        }
     }
 
     private sealed class TcpReplyDelay(CancellationToken token)
@@ -122,13 +197,20 @@ public partial class LoopbackModbusTcpTests
     {
         private readonly object _gate = new();
         private (TcpClient Client, NetworkStream Stream)? _peer;
-        private volatile bool _open;
+        private CancellationTokenSource? _portLifetime;
         private int _dropNextReply;
         private int _allowLateReply;
 
         public string PortName => connections.Endpoint;
-        public bool IsOpen => _open;
-        public void Open() => _open = true;
+        public bool IsOpen
+        {
+            get { lock (_gate) return _portLifetime is not null; }
+        }
+
+        public void Open()
+        {
+            lock (_gate) _portLifetime ??= new CancellationTokenSource();
+        }
         public void DropNextReply() => Interlocked.Exchange(ref _dropNextReply, 1);
         public void AllowNextLateReply() => Interlocked.Exchange(ref _allowLateReply, 1);
 
@@ -144,11 +226,22 @@ public partial class LoopbackModbusTcpTests
 
         public void Close()
         {
+            CancellationTokenSource? lifetime;
+            TcpClient? peer;
             lock (_gate)
             {
-                _open = false;
-                _peer?.Client.Dispose();
+                lifetime = _portLifetime;
+                _portLifetime = null;
+                peer = _peer?.Client;
                 _peer = null;
+                Interlocked.Exchange(ref _dropNextReply, 0);
+                Interlocked.Exchange(ref _allowLateReply, 0);
+            }
+
+            using (lifetime)
+            {
+                try { lifetime?.Cancel(); }
+                finally { peer?.Dispose(); }
             }
         }
 
@@ -213,23 +306,36 @@ public partial class LoopbackModbusTcpTests
 
         private async Task<(TcpClient Client, NetworkStream Stream)> GetPeerAsync(CancellationToken token)
         {
+            CancellationTokenSource lifetime;
+            CancellationTokenSource accept;
             lock (_gate)
             {
-                if (!_open) throw new ObjectDisposedException(nameof(RtuStreamPort));
+                lifetime = _portLifetime ?? throw new ObjectDisposedException(nameof(RtuStreamPort));
                 if (_peer is { } current) return current;
+                accept = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
             }
 
-            var peer = await connections.AcceptTcpClientAsync(token);
-            lock (_gate)
+            using (accept)
             {
-                if (_open)
+                var peer = await connections.AcceptTcpClientAsync(accept.Token);
+                try
                 {
-                    var connection = (peer, peer.GetStream());
-                    _peer = connection;
-                    return connection;
+                    lock (_gate)
+                    {
+                        accept.Token.ThrowIfCancellationRequested();
+                        if (!ReferenceEquals(_portLifetime, lifetime))
+                            throw new ObjectDisposedException(nameof(RtuStreamPort));
+
+                        var connection = (peer, peer.GetStream());
+                        _peer = connection;
+                        return connection;
+                    }
                 }
-                peer.Dispose();
-                throw new ObjectDisposedException(nameof(RtuStreamPort));
+                catch
+                {
+                    peer.Dispose();
+                    throw;
+                }
             }
         }
     }

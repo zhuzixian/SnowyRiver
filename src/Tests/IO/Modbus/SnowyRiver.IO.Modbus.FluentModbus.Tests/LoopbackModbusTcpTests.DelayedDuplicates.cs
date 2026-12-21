@@ -217,7 +217,9 @@ public partial class LoopbackModbusTcpTests
         var token = deadline.Token;
         using var connections = new LoopbackConnections();
         var reconnects = 0;
-        var (client, ownedTransport) = CreatePartialReplyClient(connections, rtuOverTcp, FragmentTimeoutMs,
+        // Allow the recovery peer to reply under runner load. This test checks reply identity,
+        // while the partial-reply tests exercise the shorter idle deadline.
+        var (client, ownedTransport) = CreatePartialReplyClient(connections, rtuOverTcp, 1000,
             Timeout.InfiniteTimeSpan, () => reconnects++);
         using var transport = ownedTransport;
         var function = isWrite ? ModbusFunctionCode.WriteSingleRegister : ModbusFunctionCode.ReadHoldingRegisters;
@@ -285,12 +287,12 @@ public partial class LoopbackModbusTcpTests
             }
 
             using var recovered = await newSocket.WaitAsync(token);
-            await AssertPeerSawEof(oldStream, token);
             request = await ReadRegisterRequest(recovered, rtuOverTcp, ModbusFunctionCode.ReadHoldingRegisters,
                 nextAddress, 1, token);
             var expectedValue = isWrite ? DuplicateValue : CurrentValue;
             await recovered.GetStream().WriteAsync(MakeRegisterReply(request, rtuOverTcp, expectedValue), token);
             Assert.Equal(expectedValue, Assert.Single(await ((Task<ushort[]>)second).WaitAsync(token)));
+            await AssertPeerSawEof(oldStream, token);
             await VerifyFreshRegisterRoundTrip(client, recovered, rtuOverTcp, token, rtuOverTcp ? connections : null);
             Assert.Equal(rtuOverTcp ? 4 : 2, connections.AcceptedCount);
             Assert.Equal(1, reconnects);

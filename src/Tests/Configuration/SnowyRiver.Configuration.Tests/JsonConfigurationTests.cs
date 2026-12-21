@@ -27,13 +27,12 @@ public sealed class JsonConfigurationTests : IDisposable
         var token = TestContext.Current.CancellationToken;
         using var release = new ManualResetEventSlim();
         var creating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        DelayedConfiguration.WhileCreating = () =>
+        var newer = CreateVersion(99);
+        var load = Task.Run(() => DelayedConfiguration.LoadWithCreationCallback(newer.Path, () =>
         {
             creating.SetResult();
             Assert.True(release.Wait(TimeSpan.FromSeconds(5), token));
-        };
-        var newer = CreateVersion(99);
-        var load = Task.Run(() => JsonConfiguration.Load<DelayedConfiguration>(newer.Path), token);
+        }), token);
         try
         {
             await creating.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
@@ -42,13 +41,37 @@ public sealed class JsonConfigurationTests : IDisposable
         finally
         {
             release.Set();
-            DelayedConfiguration.WhileCreating = null;
             await load;
         }
 
         Assert.Equal(99, (await load)?.Version);
         Assert.Equal(99, JsonConfiguration.Read<TestConfiguration>(newer.Path)?.Version);
         Assert.Single(_directory.GetFiles());
+    }
+
+    [Fact]
+    public async Task ConcurrentFirstLoadsKeepTheirCreationCallbacksSeparate()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var bothCreating = new Barrier(2);
+        var loads = new[] { 98, 99 }.Select(version => Task.Factory.StartNew(() =>
+        {
+            var saved = new TestConfiguration
+            {
+                Path = Path.Combine(_directory.FullName, $"settings-{version}.json"),
+                Version = version,
+            };
+            return DelayedConfiguration.LoadWithCreationCallback(saved.Path, () =>
+            {
+                Assert.True(bothCreating.SignalAndWait(TimeSpan.FromSeconds(5), token));
+                saved.Save();
+            });
+        }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+
+        var loaded = await Task.WhenAll(loads);
+
+        Assert.Equal(new[] { 98, 99 }, loaded.Select(config => Assert.IsType<DelayedConfiguration>(config).Version));
+        Assert.Equal(2, _directory.GetFiles().Length);
     }
 
     [Theory]
@@ -601,10 +624,24 @@ public sealed class JsonConfigurationTests : IDisposable
 
     private sealed class DelayedConfiguration : JsonConfiguration
     {
-        internal static Action? WhileCreating { get; set; }
+        private static readonly AsyncLocal<Action?> CreationCallback = new();
         public int Version { get; set; } = 7;
 
-        protected override void OnCreating() => WhileCreating?.Invoke();
+        internal static DelayedConfiguration? LoadWithCreationCallback(string path, Action callback)
+        {
+            var previous = CreationCallback.Value;
+            CreationCallback.Value = callback;
+            try
+            {
+                return Load<DelayedConfiguration>(path);
+            }
+            finally
+            {
+                CreationCallback.Value = previous;
+            }
+        }
+
+        protected override void OnCreating() => CreationCallback.Value?.Invoke();
     }
 
     private sealed class InstanceDefaultsConfiguration : JsonConfiguration

@@ -38,14 +38,30 @@ jobs:
             throw 'Use a release tag such as v11.0.1 or v11.0.1-rc.1.'
           }
           "RELEASE_VERSION=$($Matches.version)" >> $env:GITHUB_ENV
-      - name: Restore, build and test
+      - name: Restore and build
         run: |
           $version = @()
           if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
           dotnet restore SnowyRiver.slnx @version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet build SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-restore @version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          exit $LASTEXITCODE
+      - name: Compare isolated, reordered and empty-directory tests
+        id: test-isolation
+        if: github.ref_type != 'tag'
+        run: |
+          python ../.github/scripts/test-isolation.py --configuration $env:BUILD_CONFIGURATION --output (Join-Path $env:RUNNER_TEMP 'test-isolation')
+          exit $LASTEXITCODE
+      - name: Upload isolation test reports on failure
+        if: failure() && steps.test-isolation.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-isolation-reports
+          path: ${{ runner.temp }}/test-isolation
+      - name: Run the non-hardware regression suite
+        run: |
+          $version = @()
+          if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
           dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware' @version
           exit $LASTEXITCODE
       - name: Find the original release artifact on rerun

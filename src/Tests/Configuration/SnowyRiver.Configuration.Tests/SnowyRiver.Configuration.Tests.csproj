@@ -19,4 +19,7 @@
     <ProjectReference Include="..\..\..\Configuration\SnowyRiver.Configuration\SnowyRiver.Configuration.csproj" />
     <Using Include="Xunit" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../TestIsolation.cs" Link="TestIsolation.cs" />
+  </ItemGroup>
 </Project>

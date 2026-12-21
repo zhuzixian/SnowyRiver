@@ -43,18 +43,30 @@ public partial class LoopbackModbusTcpTests
     [InlineData(true, ResponseMismatch.SingleWriteValue)]
     [InlineData(true, ResponseMismatch.MultipleWriteQuantity)]
     [InlineData(true, ResponseMismatch.WriteLongFrame)]
-    public async Task ResponseMustMatchTheRequestShape(bool rtuOverTcp, ResponseMismatch mismatch)
+    public Task ResponseMustMatchTheRequestShape(bool rtuOverTcp, ResponseMismatch mismatch)
+        => VerifyResponseShape(rtuOverTcp, mismatch, TimeSpan.Zero, TestContext.Current.CancellationToken);
+
+    [Fact]
+    public Task ShapeRecoveryCanReceiveAFragmentedReplyAfterTheShortIdleWindow()
+        => VerifyResponseShape(rtuOverTcp: false, ResponseMismatch.ReadLongFrame,
+            TimeSpan.FromMilliseconds(FragmentTimeoutMs + 150), TestContext.Current.CancellationToken);
+
+    private static async Task VerifyResponseShape(bool rtuOverTcp, ResponseMismatch mismatch,
+        TimeSpan recoveryDelay, CancellationToken cancellationToken)
     {
         const ushort invalidReadValue = 0xC927;
         const ushort validReadValue = 0xB380;
         const ushort secondWriteValue = 0x6D35;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(7));
         var token = deadline.Token;
         using var connections = new LoopbackConnections();
         var reconnects = 0;
-        var (client, ownedTransport) = CreatePartialReplyClient(connections, rtuOverTcp, FragmentTimeoutMs,
-            Timeout.InfiniteTimeSpan, () => reconnects++);
+        // RTU's malformed short frame may be rejected when the receive window expires. A valid recovery
+        // reply is bounded by the test deadline instead of that short receive window.
+        var initialReadTimeout = rtuOverTcp ? FragmentTimeoutMs : Timeout.Infinite;
+        var (client, ownedTransport) = CreatePartialReplyClient(connections, rtuOverTcp, initialReadTimeout,
+            Timeout.InfiniteTimeSpan, () => reconnects++, reconnectReadTimeout: Timeout.Infinite);
         using var transport = ownedTransport;
         var offset = ProtocolOffset(rtuOverTcp);
         var isRead = mismatch is ResponseMismatch.ReadFunction or ResponseMismatch.ReadByteCount or
@@ -115,6 +127,8 @@ public partial class LoopbackModbusTcpTests
             await AssertPeerSawEof(firstStream, token);
             request = await ReadRegisterRequest(recovered, rtuOverTcp,
                 ModbusFunctionCode.ReadHoldingRegisters, ShapeAddress, 1, token);
+            if (recoveryDelay > TimeSpan.Zero)
+                await Task.Delay(recoveryDelay, token);
             await SendRegisterReplyInFragments(recovered, MakeRegisterReply(request, rtuOverTcp, recoveryValue),
                 read!, token);
             Assert.Equal(recoveryValue, Assert.Single(await read!.WaitAsync(token)));

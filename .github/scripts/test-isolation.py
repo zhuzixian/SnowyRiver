@@ -1,0 +1,108 @@
+import argparse
+import concurrent.futures
+import json
+import os
+import subprocess
+import xml.etree.ElementTree as ET
+from collections import Counter
+from pathlib import Path
+
+PROJECTS = {
+    "Configuration": "SnowyRiver.Configuration.Tests",
+    "LocalStorage": "SnowyRiver.LocalStorage.Tests",
+    "EF": "SnowyRiver.EF.DataAccess.Tests",
+    "IO/Modbus": "SnowyRiver.IO.Modbus.FluentModbus.Tests",
+}
+XUNIT_ARGS = ("-noLogo", "-noColor", "-noAutoReporters", "-preEnumerateTheories", "-trait-", "Category=Hardware")
+
+
+def run(command, cwd, environment=None, timeout=60):
+    result = subprocess.run(command, cwd=cwd, env=environment, timeout=timeout,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+    if result.returncode:
+        raise RuntimeError(f"{' '.join(map(str, command))} exited {result.returncode}\n{result.stdout}")
+    return result.stdout
+
+
+def run_tests(assembly, report, args=(), environment=None):
+    output = run(["dotnet", assembly, *XUNIT_ARGS, *args, "-result-xml", report],
+                 cwd=assembly.parent, environment=environment, timeout=240)
+    root = ET.parse(report).getroot()
+    errors = root.findall(".//errors/error")
+    tests = list(root.iter("test"))
+    if errors or not tests or any(test.attrib["result"] != "Pass" for test in tests):
+        raise RuntimeError(f"Expected a passing run in {report}\n{output}")
+
+    # This runner groups XML by collection. The start time records the actual execution order.
+    tests.sort(key=lambda test: test.attrib["start-rtf"])
+    return [test.attrib["name"] for test in tests]
+
+
+def check_project(project_file, output, configuration, artifacts_path):
+    properties = [f"-p:Configuration={configuration}"]
+    if artifacts_path:
+        properties.append(f"-p:ArtifactsPath={artifacts_path}")
+    target = run(["dotnet", "msbuild", project_file, *properties, "-getProperty:TargetPath"],
+                 cwd=project_file.parent)
+    assembly = Path(target.strip())
+    if not assembly.is_file():
+        raise RuntimeError(f"Build the solution before running isolation tests. Missing: {assembly}")
+
+    output.mkdir()
+    listing = run(["dotnet", assembly, *XUNIT_ARGS, "-list", "full/json"], cwd=assembly.parent)
+    (output / "discovery.json").write_text(listing, encoding="utf-8")
+    cases = [case for case in json.loads(listing) if not case["Explicit"]]
+    if len(cases) < 2:
+        raise RuntimeError(f"{project_file.stem} discovery returned fewer than two non-hardware cases.")
+
+    expected = Counter(case["DisplayName"] for case in cases)
+    serial = ("-parallelMode", "none")
+    environment = dict(os.environ, SNOWYRIVER_TEST_ORDER="forward")
+    forward = run_tests(assembly, output / "forward.xml", serial, environment)
+    reverse = run_tests(assembly, output / "reverse.xml", serial, dict(environment, SNOWYRIVER_TEST_ORDER="reverse"))
+    if Counter(forward) != expected or Counter(reverse) != expected or reverse != forward[::-1]:
+        raise RuntimeError(f"{project_file.stem} did not run the same cases in opposite orders. See {output}.")
+
+    empty = output / "empty-working-directory"
+    empty.mkdir()
+    directory_report = output / "working-directory.txt"
+    empty_environment = dict(environment, SNOWYRIVER_TEST_WORKING_DIRECTORY=str(empty),
+                             SNOWYRIVER_TEST_WORKING_DIRECTORY_REPORT=str(directory_report))
+    empty_results = run_tests(assembly, output / "empty-directory.xml", serial, empty_environment)
+    if (not directory_report.is_file() or Path(directory_report.read_text(encoding="utf-8")).resolve() != empty
+            or empty_results != forward):
+        raise RuntimeError(f"{project_file.stem} did not reproduce the forward run in {empty}. See {output}.")
+
+    def check_case(case):
+        result = run_tests(assembly, output / f"{case['ID']}.xml", ("-id", case["ID"]))
+        if result != [case["DisplayName"]]:
+            raise RuntimeError(f"Expected exactly {case['DisplayName']} from an isolated run, got {result}.")
+
+    # Wait for all children before starting another suite. Limit overlap on Windows runner CPUs.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        for _ in executor.map(check_case, cases):
+            pass
+
+    print(f"{project_file.stem}: {len(cases)} cases passed alone, in both suite orders and in an empty directory.",
+          flush=True)
+    return len(cases)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compare the Windows test isolation runs.")
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--configuration", default="Release")
+    parser.add_argument("--artifacts-path", type=Path)
+    args = parser.parse_args()
+    output = args.output.resolve()
+    output.mkdir(parents=True)
+    artifacts = args.artifacts_path.resolve() if args.artifacts_path is not None else None
+
+    tests = Path(__file__).resolve().parents[2] / "src" / "Tests"
+    total = sum(check_project(tests / folder / name / f"{name}.csproj", output / name, args.configuration, artifacts)
+                for folder, name in PROJECTS.items())
+    print(f"Verified {total} non-hardware cases across {len(PROJECTS)} test projects.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -8,11 +8,12 @@ from collections import Counter
 from pathlib import Path
 from time import perf_counter
 
+MODBUS_FOLDER = "Tests/IO/Modbus"
 PROJECTS = {
     "Tests/Configuration": "SnowyRiver.Configuration.Tests",
     "Tests/LocalStorage": "SnowyRiver.LocalStorage.Tests",
     "Tests/EF": "SnowyRiver.EF.DataAccess.Tests",
-    "Tests/IO/Modbus": "SnowyRiver.IO.Modbus.FluentModbus.Tests",
+    MODBUS_FOLDER: "SnowyRiver.IO.Modbus.FluentModbus.Tests",
     "Tests/DDD": "SnowyRiver.Domain.Shared.Tests",
     "Tests/Reflection": "SnowyRiver.Reflection.Tests",
     "Tests/OpenCv": "SnowyRiver.OpenCvSharp.Extensions.Tests",
@@ -44,7 +45,7 @@ def run_tests(assembly, report, args=(), environment=None):
     return [test.attrib["name"] for test in tests]
 
 
-def check_project(project_file, output, configuration, artifacts_path):
+def check_project(project_file, output, configuration, artifacts_path, case_workers):
     properties = [f"-p:Configuration={configuration}"]
     if artifacts_path:
         properties.append(f"-p:ArtifactsPath={artifacts_path}")
@@ -84,7 +85,7 @@ def check_project(project_file, output, configuration, artifacts_path):
 
     # Modbus spends most of this step waiting on loopback I/O. Each scenario still runs
     # its entire ordered suite serially, in a separate process with its own listeners.
-    suite_workers = 3 if project_file.stem == PROJECTS["Tests/IO/Modbus"] else 1
+    suite_workers = 3 if project_file.stem == PROJECTS[MODBUS_FOLDER] else 1
     started = perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=suite_workers) as executor:
         forward, reverse, empty_results = executor.map(check_scenario, scenarios.items())
@@ -104,9 +105,8 @@ def check_project(project_file, output, configuration, artifacts_path):
         if result != [case["DisplayName"]]:
             raise RuntimeError(f"Expected exactly {case['DisplayName']} from an isolated run, got {result}.")
 
-    # Wait for all children before starting another suite. Limit overlap on Windows runner CPUs.
     started = perf_counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=case_workers) as executor:
         for _ in executor.map(check_case, cases):
             pass
 
@@ -128,8 +128,18 @@ def main():
     artifacts = args.artifacts_path.resolve() if args.artifacts_path is not None else None
 
     source = Path(__file__).resolve().parents[2] / "src"
-    total = sum(check_project(source / folder / name / f"{name}.csproj", output / name, args.configuration, artifacts)
-                for folder, name in PROJECTS.items())
+
+    def check(folder, case_workers):
+        name = PROJECTS[folder]
+        return check_project(source / folder / name / f"{name}.csproj", output / name,
+                             args.configuration, artifacts, case_workers)
+
+    # Overlap Modbus loopback waits with one other project. The two groups run at most
+    # six test processes combined, and each ordered suite still runs cases serially.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        modbus = executor.submit(check, MODBUS_FOLDER, 4)
+        total = sum(check(folder, 2) for folder in PROJECTS if folder != MODBUS_FOLDER)
+        total += modbus.result()
     print(f"Verified {total} non-hardware cases across {len(PROJECTS)} test projects.", flush=True)
 
 

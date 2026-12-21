@@ -27,4 +27,7 @@
     <ProjectReference Include="..\..\..\..\..\WPF\SnowyRiver.WPF\SnowyRiver.WPF.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="../../../../../Tests/TestIsolation.cs" Link="TestIsolation.cs" />
+  </ItemGroup>
 </Project>

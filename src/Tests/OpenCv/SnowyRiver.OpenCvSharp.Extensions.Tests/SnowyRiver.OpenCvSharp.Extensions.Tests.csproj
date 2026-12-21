@@ -21,4 +21,7 @@
     <ProjectReference Include="../../../OpenCv/SnowyRiver.OpenCvSharp.Extensions/SnowyRiver.OpenCvSharp.Extensions.csproj" />
     <Using Include="Xunit" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../TestIsolation.cs" Link="TestIsolation.cs" />
+  </ItemGroup>
 </Project>

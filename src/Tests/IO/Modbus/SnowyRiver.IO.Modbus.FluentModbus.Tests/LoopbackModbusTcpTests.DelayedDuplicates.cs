@@ -306,7 +306,15 @@ public partial class LoopbackModbusTcpTests
             var expectedValue = isWrite ? DuplicateValue : CurrentValue;
             await recovered.GetStream().WriteAsync(MakeRegisterReply(request, rtuOverTcp, expectedValue), token);
             timeline.Mark("fixture: recovery reply sent");
-            Assert.Equal(expectedValue, Assert.Single(await ((Task<ushort[]>)second).WaitAsync(token)));
+            try
+            {
+                Assert.Equal(expectedValue, Assert.Single(await ((Task<ushort[]>)second).WaitAsync(token)));
+            }
+            catch (TimeoutException)
+            {
+                timeline.Mark("client: recovery read timed out");
+                throw;
+            }
             timeline.Mark("client: recovery read completed");
             await AssertPeerSawEof(oldStream, token);
             timeline.Mark("fixture: EOF observed on original socket");

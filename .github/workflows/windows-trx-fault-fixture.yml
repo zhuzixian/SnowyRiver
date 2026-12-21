@@ -1,0 +1,54 @@
+name: Windows TRX failure diagnostics fixture
+
+on:
+  push:
+    branches: [codex/windows-trx-assertion-failure, codex/windows-trx-connection-timeout]
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_VERSION: '11.0.x'
+  BUILD_CONFIGURATION: Release
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Apply the branch-specific Modbus fault
+        working-directory: .
+        run: python -B .github/scripts/inject-trx-fault.py
+      - name: Restore and build
+        if: steps.existing-verification.outputs.run-id == ''
+        run: |
+          $version = @()
+          if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
+          dotnet restore SnowyRiver.slnx @version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-restore @version
+          exit $LASTEXITCODE
+      - name: Run the non-hardware regression suite
+        id: test-regression
+        if: steps.existing-verification.outputs.run-id == ''
+        run: |
+          $version = @()
+          if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
+          dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware' --logger 'trx;LogFilePrefix=non-hardware' @version
+          exit $LASTEXITCODE
+      - name: Upload full regression TRX reports on failure
+        if: failure() && steps.test-regression.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: non-hardware-regression-trx-${{ github.run_attempt }}
+          path: src/**/TestResults/**/non-hardware*.trx

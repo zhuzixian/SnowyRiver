@@ -1,5 +1,6 @@
 import argparse
 from pathlib import Path, PureWindowsPath
+import re
 import xml.etree.ElementTree as ET
 
 
@@ -22,9 +23,11 @@ EXPECTED_TESTS = {
 }
 
 
-def verify_reports(source):
+def verify_reports(source, prefix):
+    if not re.fullmatch(r"non-hardware-[0-9]+-[0-9]+", prefix):
+        raise ValueError(f"Invalid regression report prefix: {prefix}")
     reports = {}
-    for report in sorted(source.glob("**/TestResults/non-hardware*.trx")):
+    for report in sorted(source.glob(f"**/TestResults/{prefix}_*.trx")):
         project = report.parent.parent.name
         if project not in EXPECTED_TESTS:
             raise ValueError(f"Unexpected test project report: {report}")
@@ -37,7 +40,11 @@ def verify_reports(source):
         raise ValueError(f"Missing regression reports for {', '.join(sorted(missing))}")
 
     for project, expected in EXPECTED_TESTS.items():
-        root = ET.parse(reports[project]).getroot()
+        report = reports[project]
+        try:
+            root = ET.parse(report).getroot()
+        except ET.ParseError as error:
+            raise ValueError(f"Invalid regression report {report}: {error}") from error
         assemblies = {PureWindowsPath(test.attrib["storage"]).stem.casefold()
                       for test in root.findall("./{*}TestDefinitions/{*}UnitTest")}
         summary = root.find("./{*}ResultSummary")
@@ -59,8 +66,9 @@ def verify_reports(source):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Verify the Windows non-hardware regression reports.")
     parser.add_argument("source", type=Path, help="Directory containing the test projects")
+    parser.add_argument("prefix", help="TRX filename prefix for the current Actions run and attempt")
     args = parser.parse_args()
     try:
-        verify_reports(args.source)
+        verify_reports(args.source, args.prefix)
     except (ValueError, KeyError, ET.ParseError, OSError) as error:
         parser.exit(1, f"Regression coverage check failed: {error}\n")

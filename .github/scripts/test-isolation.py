@@ -8,10 +8,15 @@ from collections import Counter
 from pathlib import Path
 
 PROJECTS = {
-    "Configuration": "SnowyRiver.Configuration.Tests",
-    "LocalStorage": "SnowyRiver.LocalStorage.Tests",
-    "EF": "SnowyRiver.EF.DataAccess.Tests",
-    "IO/Modbus": "SnowyRiver.IO.Modbus.FluentModbus.Tests",
+    "Tests/Configuration": "SnowyRiver.Configuration.Tests",
+    "Tests/LocalStorage": "SnowyRiver.LocalStorage.Tests",
+    "Tests/EF": "SnowyRiver.EF.DataAccess.Tests",
+    "Tests/IO/Modbus": "SnowyRiver.IO.Modbus.FluentModbus.Tests",
+    "Tests/DDD": "SnowyRiver.Domain.Shared.Tests",
+    "Tests/Reflection": "SnowyRiver.Reflection.Tests",
+    "Tests/OpenCv": "SnowyRiver.OpenCvSharp.Extensions.Tests",
+    # BlinkAnimation has one case. Run its suite to exercise a genuinely different order.
+    "Demo/WPF/SnowyRiver.Demo.WPF/Tests": "SnowyRiver.Demo.WPF.Modules.ModuleName.Tests",
 }
 XUNIT_ARGS = ("-noLogo", "-noColor", "-noAutoReporters", "-preEnumerateTheories", "-trait-", "Category=Hardware")
 
@@ -72,6 +77,9 @@ def check_project(project_file, output, configuration, artifacts_path):
     if (not directory_report.is_file() or Path(directory_report.read_text(encoding="utf-8")).resolve() != empty
             or empty_results != forward):
         raise RuntimeError(f"{project_file.stem} did not reproduce the forward run in {empty}. See {output}.")
+    leftovers = sorted(path.name for path in empty.iterdir())
+    if leftovers:
+        raise RuntimeError(f"{project_file.stem} left files in the test working directory: {leftovers}.")
 
     def check_case(case):
         result = run_tests(assembly, output / f"{case['ID']}.xml", ("-id", case["ID"]))
@@ -98,8 +106,8 @@ def main():
     output.mkdir(parents=True)
     artifacts = args.artifacts_path.resolve() if args.artifacts_path is not None else None
 
-    tests = Path(__file__).resolve().parents[2] / "src" / "Tests"
-    total = sum(check_project(tests / folder / name / f"{name}.csproj", output / name, args.configuration, artifacts)
+    source = Path(__file__).resolve().parents[2] / "src"
+    total = sum(check_project(source / folder / name / f"{name}.csproj", output / name, args.configuration, artifacts)
                 for folder, name in PROJECTS.items())
     print(f"Verified {total} non-hardware cases across {len(PROJECTS)} test projects.", flush=True)
 

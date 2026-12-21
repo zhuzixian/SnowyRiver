@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using OpenCvSharp;
 
 namespace SnowyRiver.OpenCvSharp.Extensions.Tests;
@@ -97,5 +98,11 @@ public sealed class MatConverterTests
 
         Assert.Equal((byte)25, source.At<byte>(0, 0));
         Assert.Equal((byte)51, result.At<byte>(0, 0));
+
+        using var process = Process.GetCurrentProcess();
+        var nativeModule = Assert.Single(process.Modules.Cast<ProcessModule>(),
+            module => string.Equals(module.ModuleName, "OpenCvSharpExtern.dll", StringComparison.OrdinalIgnoreCase));
+        var testDirectory = Path.GetDirectoryName(typeof(MatConverterTests).Assembly.Location)!;
+        Assert.StartsWith(testDirectory + Path.DirectorySeparatorChar, nativeModule.FileName, StringComparison.OrdinalIgnoreCase);
     }
 }

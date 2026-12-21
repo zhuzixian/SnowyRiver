@@ -1,0 +1,126 @@
+name: Windows CI environment boundary fixture
+
+on:
+  push:
+    branches: ['codex/windows-ci-environment-fixture-20261221-170734']
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  verify:
+    name: ${{ matrix.scenario }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"scenario":"image","runner":"windows-2022","sdk":"11.0.101","configuration":"Release"},{"scenario":"sdk","runner":"windows-latest","sdk":"11.0.100","configuration":"Release"},{"scenario":"configuration","runner":"windows-latest","sdk":"11.0.101","configuration":"Debug"},{"scenario":"matching","runner":"windows-latest","sdk":"11.0.101","configuration":"Release"}]
+    env:
+      CI_SCENARIO: ${{ matrix.scenario }}
+      BUILD_CONFIGURATION: ${{ matrix.configuration }}
+      DOTNET_VERSION: '11.0.x'
+      EXPECTED_SDK: ${{ matrix.sdk }}
+      EXPECTED_INPUTS: '{"tree":"0baab8df4ef1a86725b547c292954b0c79aa3bd0","configuration":"Release","dotnet_version":"11.0.x","sdk_version":"11.0.101","runner_arch":"X64","image_os":"win25-vs2026","image_version":"20261213.340.1"}'
+      EXPECTED_RUN: '50765396567'
+      SOURCE_COMMIT: '6693db81f33399d75f3b9746655b9e4a21491e6f'
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_COMMIT }}
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ matrix.sdk }}
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/boundary-dotnet
+      - name: Confirm actual inputs and identical source tree
+        run: |
+          @'
+          import json
+          import os
+          import sys
+          sys.path.insert(0, "../.github/scripts")
+          from windows_verification import build_inputs
+
+          baseline = json.loads(os.environ["EXPECTED_INPUTS"])
+          current = build_inputs()
+          scenario = os.environ["CI_SCENARIO"]
+          print("MeasuredInputs: " + json.dumps(current, sort_keys=True), flush=True)
+          assert current.keys() == baseline.keys(), (current, baseline)
+          assert current["sdk_version"] == os.environ["EXPECTED_SDK"], current
+          differences = {key for key in baseline if current[key] != baseline[key]}
+          if scenario == "image":
+              assert differences and differences <= {"image_os", "image_version"}, differences
+          else:
+              assert differences == {"sdk": {"sdk_version"}, "configuration": {"configuration"}, "matching": set()}[scenario], differences
+          print("MeasuredDifferences: " + ", ".join(sorted(differences)))
+          '@ | python -B -
+          exit $LASTEXITCODE
+      - name: Look up existing Windows verification
+        id: existing-verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $env:GITHUB_SHA = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $env:GITHUB_SHA -ne $env:SOURCE_COMMIT) { throw 'Wrong source commit.' }
+          $decision = python ../.github/scripts/windows_verification.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $decision | Write-Host
+          $mismatch = $decision | Where-Object { $_ -like 'Windows verification inputs differ: *' }
+          if ($env:CI_SCENARIO -eq 'matching') {
+            if ($mismatch) { throw 'The matching control was rejected.' }
+          } else {
+            $expected = switch ($env:CI_SCENARIO) {
+              'image' { '^Windows verification inputs differ: (image_os, image_version|image_os|image_version)\.$' }
+              'sdk' { '^Windows verification inputs differ: sdk_version\.$' }
+              'configuration' { '^Windows verification inputs differ: configuration\.$' }
+            }
+            if (!$mismatch -or $mismatch -notmatch $expected) { throw 'The expected mismatch did not determine the result.' }
+          }
+      - name: Assert expected reuse decision
+        env:
+          VERIFIED_RUN: ${{ steps.existing-verification.outputs.run-id }}
+        run: |
+          if ($env:CI_SCENARIO -eq 'matching') {
+            if ($env:VERIFIED_RUN -ne $env:EXPECTED_RUN) { throw 'Expected the exact PR receipt to be reused.' }
+          } elseif ($env:VERIFIED_RUN) {
+            throw 'A changed build environment reused the source verification.'
+          }
+      - name: Restore and build
+        if: steps.existing-verification.outputs.run-id == ''
+        run: |
+          $version = @()
+          if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
+          dotnet restore SnowyRiver.slnx @version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-restore @version
+          exit $LASTEXITCODE
+      - name: Test Windows verification reuse rules
+        if: github.ref_type != 'tag' && steps.existing-verification.outputs.run-id == ''
+        working-directory: .
+        run: python -B -m unittest discover -s .github/scripts -p 'test_windows_verification.py'
+      - name: Compare isolated, reordered and empty-directory tests
+        id: test-isolation
+        if: github.ref_type != 'tag' && steps.existing-verification.outputs.run-id == ''
+        run: |
+          python ../.github/scripts/test-isolation.py --configuration $env:BUILD_CONFIGURATION --output (Join-Path $env:RUNNER_TEMP 'test-isolation')
+          exit $LASTEXITCODE
+      - name: Upload isolation test reports on failure
+        if: failure() && steps.test-isolation.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-isolation-reports-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/test-isolation
+      - name: Run the non-hardware regression suite
+        if: steps.existing-verification.outputs.run-id == ''
+        run: |
+          $version = @()
+          if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
+          dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware' @version
+          exit $LASTEXITCODE

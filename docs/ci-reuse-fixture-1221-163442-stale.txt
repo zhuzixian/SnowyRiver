@@ -1,1 +1,0 @@
-Temporary CI coverage fixture for the stale boundary.

@@ -35,7 +35,7 @@ public sealed class DialogViewModelTests
     {
         var token = TestContext.Current.CancellationToken;
         var complete = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var dialog = new TestDialog { ConfirmWork = () => complete.Task, CancelWork = () => complete.Task };
+        var dialog = new TestDialog { ConfirmWork = _ => complete.Task, CancelWork = _ => complete.Task };
         var confirm = dialog.ConfirmCommand;
         var cancel = dialog.CancelCommand;
         var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -74,7 +74,7 @@ public sealed class DialogViewModelTests
         var attempts = 0;
         var dialog = new TestDialog
         {
-            ConfirmWork = () => ++attempts == 1
+            ConfirmWork = _ => ++attempts == 1
                 ? Task.FromException<string?>(new InvalidOperationException("Test dialog failure."))
                 : Task.FromResult<string?>("confirmed")
         };
@@ -93,12 +93,58 @@ public sealed class DialogViewModelTests
         Assert.Equal("confirmed", result.Value);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosingCancelsThePreviousActionAndLeavesTheNextSessionUsable(bool confirmFirst)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var previousExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dialog = new TestDialog
+        {
+            ConfirmWork = confirmFirst ? FinishOldActionAsync : _ => Task.FromResult<string?>("new session"),
+            CancelWork = confirmFirst ? null : FinishOldActionAsync
+        };
+        var command = confirmFirst ? dialog.ConfirmCommand : dialog.CancelCommand;
+        dialog.OnDialogOpened(new DialogParameters());
+        command.Execute();
+        try
+        {
+            dialog.OnDialogClosed();
+            await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+            dialog.OnDialogOpened(new DialogParameters());
+            var next = confirmFirst ? dialog.CancelCommand : dialog.ConfirmCommand;
+            Assert.True(next.CanExecute());
+            next.Execute();
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        await previousExited.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        var result = Assert.IsType<DialogResult<string>>(Assert.Single(dialog.Results));
+        Assert.Equal(confirmFirst ? ButtonResult.Cancel : ButtonResult.OK, result.Result);
+        Assert.Equal(confirmFirst ? null : "new session", result.Value);
+
+        async Task<string?> FinishOldActionAsync(CancellationToken dialogToken)
+        {
+            using var registration = dialogToken.Register(() => canceled.TrySetResult());
+            await release.Task.WaitAsync(token);
+            previousExited.TrySetResult();
+            return "closed session";
+        }
+    }
+
     private sealed class TestDialog : DialogViewModelBase<string>
     {
         public bool ConfirmationAllowed { get; init; } = true;
         public bool CancellationAllowed { get; init; } = true;
-        public Func<Task<string?>>? ConfirmWork { get; init; }
-        public Func<Task>? CancelWork { get; init; }
+        public Func<CancellationToken, Task<string?>>? ConfirmWork { get; init; }
+        public Func<CancellationToken, Task>? CancelWork { get; init; }
         public int Confirmations { get; private set; }
         public int Cancellations { get; private set; }
         public List<IDialogResult> Results { get; } = [];
@@ -109,13 +155,13 @@ public sealed class DialogViewModelTests
         protected override Task<string?> ConfirmAsync(CancellationToken cancellationToken = default)
         {
             Confirmations++;
-            return ConfirmWork?.Invoke() ?? Task.FromResult<string?>("confirmed");
+            return ConfirmWork?.Invoke(cancellationToken) ?? Task.FromResult<string?>("confirmed");
         }
 
         protected override Task CancelAsync(CancellationToken cancellationToken = default)
         {
             Cancellations++;
-            return CancelWork?.Invoke() ?? Task.CompletedTask;
+            return CancelWork?.Invoke(cancellationToken) ?? Task.CompletedTask;
         }
 
         protected override void Close(IDialogResult result) => Results.Add(result);

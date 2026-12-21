@@ -7,6 +7,132 @@ namespace SnowyRiver.ComponentModel.Tests;
 public sealed class ObservableCollectionExTests
 {
     [Fact]
+    public void ResetSubscriberCanModifyTheCollectionAndRebuildItsMirror()
+    {
+        var collection = new ObservableCollectionEx<int>();
+        var mirror = new List<int>();
+        var resetCount = 0;
+        collection.CollectionChanged += (_, change) =>
+        {
+            if (change.Action == NotifyCollectionChangedAction.Reset)
+            {
+                if (resetCount++ == 0) collection.Insert(0, 5);
+                mirror.Clear();
+                mirror.AddRange(collection);
+            }
+            else if (change.Action == NotifyCollectionChangedAction.Add)
+            {
+                mirror.Insert(change.NewStartingIndex, (int)change.NewItems![0]!);
+            }
+        };
+
+        collection.AddRange([10, 20]);
+        collection.Add(30);
+
+        Assert.Equal([5, 10, 20, 30], mirror);
+        Assert.Equal(2, resetCount);
+    }
+
+    [Fact]
+    public void FailedDerivedPropertyHookResynchronizesOnTheNextChange()
+    {
+        var collection = new ThrowingPropertyCollection();
+        var actions = TrackActions(collection);
+
+        Assert.Throws<InvalidOperationException>(() => collection.Add(10));
+        Assert.Empty(actions);
+        collection.Add(20);
+
+        Assert.Equal(new[] { 10, 20 }, collection.ToArray());
+        Assert.Equal([NotifyCollectionChangedAction.Reset], actions);
+    }
+
+    [Fact]
+    public void BatchOpenedByAFailingCallbackStillNotifiesWhenItCloses()
+    {
+        var collection = new ObservableCollectionEx<int>();
+        var actions = TrackActions(collection);
+        IDisposable? nested = null;
+        PropertyChangedEventHandler handler = (_, args) =>
+        {
+            if (args.PropertyName != nameof(collection.Count)) return;
+            nested = collection.BeginBulkOperation();
+            collection.Add(20);
+            throw new InvalidOperationException("property callback failed");
+        };
+        ((INotifyPropertyChanged)collection).PropertyChanged += handler;
+
+        Assert.Throws<InvalidOperationException>(() => collection.Add(10));
+        ((INotifyPropertyChanged)collection).PropertyChanged -= handler;
+        Assert.Empty(actions);
+        Assert.NotNull(nested);
+        nested.Dispose();
+
+        Assert.Equal([10, 20], collection);
+        Assert.Equal([NotifyCollectionChangedAction.Reset], actions);
+    }
+
+    private sealed class ThrowingPropertyCollection : ObservableCollectionEx<int>
+    {
+        private bool _throwOnce = true;
+
+        protected override void OnPropertyChanged(PropertyChangedEventArgs e)
+        {
+            if (_throwOnce && e.PropertyName == "Item[]")
+            {
+                _throwOnce = false;
+                throw new InvalidOperationException("derived property hook failed");
+            }
+            base.OnPropertyChanged(e);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PropertyCallbackCanChangeTheCollectionWhileNotificationsAreBeingPublished(bool batch)
+    {
+        var collection = new ObservableCollectionEx<int>();
+        var actions = TrackActions(collection);
+        var changing = false;
+        ((INotifyPropertyChanged)collection).PropertyChanged += (_, args) =>
+        {
+            if (changing || args.PropertyName != nameof(collection.Count)) return;
+            changing = true;
+            collection.Add(20);
+        };
+
+        if (batch) collection.AddRange([10]);
+        else collection.Add(10);
+
+        Assert.Equal(new[] { 10, 20 }, collection);
+        Assert.Equal([NotifyCollectionChangedAction.Reset], actions);
+
+        collection.Add(30);
+        Assert.Equal([NotifyCollectionChangedAction.Reset, NotifyCollectionChangedAction.Add], actions);
+    }
+
+    [Fact]
+    public void FailedPropertyCallbackDoesNotLeaveAChangeForTheNextBatch()
+    {
+        var collection = new ObservableCollectionEx<int>();
+        var actions = TrackActions(collection);
+        PropertyChangedEventHandler throwing = (_, _) => throw new InvalidOperationException("callback failed");
+        ((INotifyPropertyChanged)collection).PropertyChanged += throwing;
+        Assert.Throws<InvalidOperationException>(() => collection.AddRange([10]));
+        ((INotifyPropertyChanged)collection).PropertyChanged -= throwing;
+
+        using (collection.BeginBulkOperation()) { }
+        Assert.Empty(actions);
+
+        collection.Add(20);
+        collection.Add(30);
+
+        Assert.Equal([10, 20, 30], collection);
+        Assert.Equal([NotifyCollectionChangedAction.Reset, NotifyCollectionChangedAction.Add], actions);
+    }
+
+    [Fact]
     public void NestedBatchesNotifyOnlyAfterTheOuterScopeEnds()
     {
         var collection = new ObservableCollectionEx<int>();

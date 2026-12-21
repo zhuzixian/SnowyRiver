@@ -12,11 +12,27 @@ public class RetryModbusRtuClient(
         IModbusRtuClient
 {
     private ISerialPort? _serialPort;
+    private ObservedRtuPort? _transportPort;
     private ModbusRtuSerialPort? _ownedSerialPort;
     private (string PortName, long RetryDeadline)? _lastOwnedPortClose;
     private volatile bool _closed;
 
     public override bool IsConnected => !_closed && base.IsConnected;
+
+    private protected override async Task<TResult> ExecuteTransportAsync<TResult>(
+        Func<CancellationToken, Task<TResult>> operation, CancellationToken token, Action? onSend)
+    {
+        var port = _transportPort;
+        if (port is not null) port.OnSend = onSend;
+        try
+        {
+            return await operation(token).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (port is not null) port.OnSend = null;
+        }
+    }
 
     public override void Connect()
     {
@@ -25,6 +41,7 @@ public class RetryModbusRtuClient(
 
     public void Connect(string port)
     {
+        ThrowIfInsideCallback();
         using var connectionLock = AsyncLocker.Lock();
         ThrowIfReconnectCanceled();
         var serialPort = new ModbusRtuSerialPort(port, options);
@@ -50,6 +67,7 @@ public class RetryModbusRtuClient(
     {
         ArgumentNullException.ThrowIfNull(serialPort);
 
+        ThrowIfInsideCallback();
         using var connectionLock = AsyncLocker.Lock();
         ThrowIfReconnectCanceled();
         InitializePort(serialPort, endianness);
@@ -77,10 +95,11 @@ public class RetryModbusRtuClient(
             serialPort.Open();
         }
 
+        var transportPort = new ObservedRtuPort(serialPort);
         try
         {
             modbusClient.Close();
-            modbusClient.Initialize(serialPort, endianness);
+            modbusClient.Initialize(transportPort, endianness);
         }
         catch
         {
@@ -91,6 +110,7 @@ public class RetryModbusRtuClient(
         var previousOwnedPort = _ownedSerialPort;
         _ownedSerialPort = ReferenceEquals(previousOwnedPort, serialPort) ? previousOwnedPort : ownedPort;
         _serialPort = serialPort as ISerialPort;
+        _transportPort = transportPort;
         _closed = false;
         MarkConnectionOpen();
         if (!ReferenceEquals(previousOwnedPort, _ownedSerialPort))
@@ -104,6 +124,7 @@ public class RetryModbusRtuClient(
         var ownedPort = _ownedSerialPort;
         _closed = true;
         _serialPort = null;
+        _transportPort = null;
         _ownedSerialPort = null;
 
         try
@@ -140,12 +161,40 @@ public class RetryModbusRtuClient(
 
     public void Execute(Action<ISerialPort> action)
     {
+        ThrowIfInsideCallback();
         using var connectionLock = AsyncLocker.Lock();
         if (_serialPort is null)
         {
             throw new InvalidOperationException("Serial port is not connected.");
         }
 
+        using var callback = EnterCallback();
         action(_serialPort);
+    }
+
+    private sealed class ObservedRtuPort(IModbusRtuSerialPort port) : IModbusRtuSerialPort
+    {
+        internal Action? OnSend { get; set; }
+
+        public string PortName => port.PortName;
+        public bool IsOpen => port.IsOpen;
+        public void Open() => port.Open();
+        public void Close() => port.Close();
+        public int Read(byte[] buffer, int offset, int count) => port.Read(buffer, offset, count);
+        public Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => port.ReadAsync(buffer, offset, count, cancellationToken);
+
+        public void Write(byte[] buffer, int offset, int count)
+        {
+            OnSend?.Invoke();
+            port.Write(buffer, offset, count);
+        }
+
+        public Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            OnSend?.Invoke();
+            return port.WriteAsync(buffer, offset, count, cancellationToken);
+        }
     }
 }

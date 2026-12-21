@@ -54,6 +54,7 @@ public static class DiagCodes
 
     // PDF 后处理
     public const string PDF_ENCRYPT_FAIL = nameof(PDF_ENCRYPT_FAIL);
+    public const string COMPLETION_PROGRESS_FAIL = nameof(COMPLETION_PROGRESS_FAIL);
 }
 
 /// <summary>转换诊断条目。</summary>

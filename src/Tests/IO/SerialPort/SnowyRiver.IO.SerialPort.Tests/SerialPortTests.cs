@@ -2,6 +2,69 @@
 
 public class SerialPortTests
 {
+    [Theory]
+    [InlineData("existing")]
+    [InlineData("characters")]
+    [InlineData("line")]
+    public async Task StrictDecodingFailureKeepsUnreturnedInputForByteReads(string operation)
+    {
+        byte[] input = [(byte)'A', 0xff, (byte)'B'];
+        var encoding = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        using var source = new MemoryStream(input);
+        var reader = new SerialLineReader(_ => ValueTask.FromResult(source.ReadByte()));
+        var token = TestContext.Current.CancellationToken;
+
+        await Assert.ThrowsAsync<System.Text.DecoderFallbackException>(async () =>
+        {
+            switch (operation)
+            {
+                case "existing":
+                    reader.ReadExisting(encoding, source.ReadByte, () => source.Position < source.Length);
+                    break;
+                case "characters":
+                    reader.ReadCharacters(encoding, new char[2], source.ReadByte, () => source.Position < source.Length);
+                    break;
+                default:
+                    await reader.ReadAsync(encoding, "\n", token);
+                    break;
+            }
+        });
+
+        reader.PrepareByteRead();
+        var replayed = new byte[2];
+        Assert.Equal(replayed.Length, reader.ReadBufferedBytes(replayed));
+        Assert.Equal(input[..2], replayed);
+        Assert.Equal('B', source.ReadByte());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TransportTimeoutDuringTextReadKeepsByteAndCharacterPositionsAligned(bool readExisting)
+    {
+        using var source = new MemoryStream("AB"u8.ToArray());
+        var reader = new SerialLineReader(_ => ValueTask.FromResult(source.ReadByte()));
+        var encoding = System.Text.Encoding.UTF8;
+        var characters = new char[2];
+        var injectTimeout = true;
+
+        Assert.Throws<TimeoutException>(() =>
+        {
+            if (readExisting)
+                reader.ReadExisting(encoding, ReadByte, HasBytes);
+            else
+                reader.ReadCharacters(encoding, characters, ReadByte, HasBytes);
+        });
+
+        injectTimeout = false;
+        Assert.Equal("B", reader.ReadExisting(encoding, ReadByte, HasBytes));
+        reader.PrepareByteRead();
+        Assert.Equal(0, reader.ReadBufferedBytes(new byte[1]));
+
+        int ReadByte() => injectTimeout && source.Position == 1 ? throw new TimeoutException() : source.ReadByte();
+        bool HasBytes() => source.Position < source.Length;
+    }
+
     [Fact]
     public async Task OversizeDiscardSurvivesFramingChangesAndInvalidByteSequences()
     {
@@ -194,6 +257,50 @@ public class SerialPortTests
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => read.WaitAsync(token));
         Assert.Equal("The serial port is closing.", error.Message);
+    }
+
+    [Fact]
+    public async Task ByteReadCanResumeAfterACharacterReadConsumesPartOfATimedOutLine()
+    {
+        var encoding = System.Text.Encoding.UTF8;
+        var input = encoding.GetBytes("A甲😀");
+        var cutoff = input.Length - 2;
+        using var source = new MemoryStream(input);
+        var reader = new SerialLineReader(_ => source.Position == cutoff
+            ? ValueTask.FromException<int>(new TimeoutException())
+            : ValueTask.FromResult(source.ReadByte()));
+        var token = TestContext.Current.CancellationToken;
+
+        await Assert.ThrowsAsync<TimeoutException>(() => reader.ReadAsync(encoding, "\n", token));
+        var characters = new char[1];
+        Assert.Equal(1, reader.ReadCharacters(encoding, characters, source.ReadByte, () => false));
+        Assert.Equal('A', characters[0]);
+
+        reader.PrepareByteRead();
+        var remainder = new byte[cutoff - 1];
+        Assert.Equal(remainder.Length, reader.ReadBufferedBytes(remainder));
+        Assert.Equal(input[1..cutoff], remainder);
+        Assert.Equal(0, reader.ReadBufferedBytes(remainder));
+    }
+
+    [Fact]
+    public async Task LineReadCanResumeAfterCharacterReadConsumesTheStartOfItsBufferedDelimiter()
+    {
+        var encoding = System.Text.Encoding.ASCII;
+        using var source = new MemoryStream("aababaab"u8.ToArray());
+        var canRead = false;
+        var reader = new SerialLineReader(_ => source.Position == 2 && !canRead
+            ? ValueTask.FromException<int>(new TimeoutException())
+            : ValueTask.FromResult(source.ReadByte()));
+        var token = TestContext.Current.CancellationToken;
+
+        await Assert.ThrowsAsync<TimeoutException>(() => reader.ReadAsync(encoding, "aab", token));
+        var characters = new char[1];
+        Assert.Equal(1, reader.ReadCharacters(encoding, characters, source.ReadByte, () => false));
+        Assert.Equal('a', characters[0]);
+
+        canRead = true;
+        Assert.Equal("abab", await reader.ReadAsync(encoding, "aab", token));
     }
 
     [Fact]

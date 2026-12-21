@@ -1,4 +1,5 @@
 using System.IO;
+using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using SnowyRiver.Documents.Converter.Model;
 using ConversionOptions = SnowyRiver.Documents.Converter.Abstractions.ConversionOptions;
@@ -17,14 +18,18 @@ internal static class PowerPointReader
 {
     public static IrDocument Read(Stream source, ConversionOptions options) => Read(source, options, null);
 
-    public static IrDocument Read(Stream source, ConversionOptions options, SnowyRiver.Documents.Converter.Abstractions.ConversionDiagnostics? diagnostics)
+    public static IrDocument Read(Stream source, ConversionOptions options, SnowyRiver.Documents.Converter.Abstractions.ConversionDiagnostics? diagnostics,
+        CancellationToken cancellationToken = default, bool preparedInput = false)
     {
-        using var ms = new MemoryStream();
-        source.CopyTo(ms);
-        ms.Position = 0;
+        using var buffer = preparedInput ? null : new MemoryStream();
+        if (buffer != null)
+        {
+            DocumentConverter.CopyInput(source, buffer, cancellationToken);
+            buffer.Position = 0;
+        }
 
         var ir = new IrDocument();
-        using var doc = PresentationDocument.Open(ms, false);
+        using var doc = PresentationDocument.Open(buffer ?? source, false);
         var pres = doc.PresentationPart ?? throw new InvalidDataException("PowerPoint 文档缺少 PresentationPart。");
 
         ir.Title = options.Title ?? doc.PackageProperties.Title;
@@ -40,26 +45,34 @@ internal static class PowerPointReader
         int slideIndex = 0;
         foreach (var sldId in sldIdList)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var rid = sldId.RelationshipId?.Value;
             if (string.IsNullOrEmpty(rid)) continue;
             if (pres.GetPartById(rid!) is not SlidePart slidePart) continue;
 
             if (slideIndex > 0) ir.Blocks.Add(IrBlock.NewPage());
             slideIndex++;
-            BuildSlide(slidePart, ir, slideIndex, diagnostics);
+            BuildSlide(slidePart, ir, slideIndex, cancellationToken);
         }
 
         diagnostics?.Info("PPTX_SLIDES", $"共解析幻灯片 {slideIndex} 张。");
         return ir;
     }
 
-    private static void BuildSlide(SlidePart part, IrDocument ir, int slideIndex, SnowyRiver.Documents.Converter.Abstractions.ConversionDiagnostics? diag)
+    private static void BuildSlide(SlidePart part, IrDocument ir, int slideIndex, CancellationToken cancellationToken)
     {
         var tree = part.Slide?.CommonSlideData?.ShapeTree;
         if (tree == null) return;
 
-        foreach (var child in tree.ChildElements)
+        ReadShapes(tree.ChildElements, part, ir, slideIndex, cancellationToken);
+    }
+
+    private static void ReadShapes(OpenXmlElementList shapes, SlidePart part, IrDocument ir, int slideIndex,
+        CancellationToken cancellationToken)
+    {
+        foreach (var child in shapes)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             switch (child)
             {
                 case P.Shape sh:
@@ -72,12 +85,7 @@ internal static class PowerPointReader
                     BuildPicture(pic, part, ir);
                     break;
                 case P.GroupShape gs:
-                    foreach (var inner in gs.ChildElements)
-                    {
-                        if (inner is P.Shape s2) BuildShape(s2, ir, slideIndex);
-                        else if (inner is P.Picture p2) BuildPicture(p2, part, ir);
-                        else if (inner is P.GraphicFrame g2) BuildGraphicFrame(g2, ir);
-                    }
+                    ReadShapes(gs.ChildElements, part, ir, slideIndex, cancellationToken);
                     break;
             }
         }
@@ -133,11 +141,20 @@ internal static class PowerPointReader
             if (buAuto == null) ip.ListLabel = buChar?.Char?.Value ?? "•";
         }
 
-        foreach (var run in para.Elements<A.Run>())
+        foreach (var element in para.ChildElements)
         {
-            var text = run.Text?.Text ?? string.Empty;
+            if (element is A.Break)
+            {
+                ip.Runs.Add(new IrRun { Text = "\n" });
+                continue;
+            }
+            var (text, rPr) = element switch
+            {
+                A.Run run => (run.Text?.Text, run.RunProperties),
+                A.Field field => (field.Text?.Text, field.RunProperties),
+                _ => (null, null),
+            };
             if (string.IsNullOrEmpty(text)) continue;
-            var rPr = run.RunProperties;
             var ir0 = new IrRun
             {
                 Text = text,
@@ -156,12 +173,6 @@ internal static class PowerPointReader
             ip.Runs.Add(ir0);
         }
 
-        // 处理纯换行
-        if (ip.Runs.Count == 0)
-        {
-            foreach (var br in para.Elements<A.Break>())
-                ip.Runs.Add(new IrRun { Text = string.Empty });
-        }
         if (ip.Runs.Count == 0) return null;
         return ip;
     }

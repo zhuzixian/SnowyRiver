@@ -32,7 +32,7 @@ internal static class EnumBindingHelper
     /// <param name="enumType">枚举类型或可空枚举类型。</param>
     /// <param name="includeNullItem">是否强制包含空项。</param>
     /// <returns>枚举值数组；需要时首项为 <see langword="null"/>。</returns>
-    internal static object?[] GetValues(Type enumType, bool includeNullItem)
+    internal static object?[] GetValues(Type enumType, bool includeNullItem, bool copy = false)
     {
         var actualEnumType = GetActualEnumType(enumType, nameof(enumType));
         var cachedValues = EnumValuesCache.GetOrAdd(actualEnumType, static type =>
@@ -49,7 +49,7 @@ internal static class EnumBindingHelper
 
         var isNullableEnum = Nullable.GetUnderlyingType(enumType) is not null;
         if (!isNullableEnum && !includeNullItem)
-            return cachedValues;
+            return copy ? (object?[])cachedValues.Clone() : cachedValues;
 
         var result = new object?[cachedValues.Length + 1];
         cachedValues.CopyTo(result, 1);

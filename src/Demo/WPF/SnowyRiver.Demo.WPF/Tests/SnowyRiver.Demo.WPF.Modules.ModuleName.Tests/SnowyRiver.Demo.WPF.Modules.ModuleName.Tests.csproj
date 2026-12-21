@@ -22,6 +22,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\SnowyRiver.Demo.WPF\SnowyRiver.Demo.WPF.csproj" />
     <ProjectReference Include="..\..\..\..\..\WPF\SnowyRiver.WPF.MaterialDesignInPrism\SnowyRiver.WPF.MaterialDesignInPrism.csproj" />
+    <ProjectReference Include="..\..\..\..\..\WPF\SnowyRiver.WPF.MarkupExtension\SnowyRiver.WPF.MarkupExtension.csproj" />
   </ItemGroup>
 
 </Project>

@@ -23,11 +23,11 @@ public abstract class RetryModbusTcpClientBase(
     private protected virtual bool NeedsEndOfStreamDetection => false;
 
     private protected override async Task<TResult> ExecuteTransportAsync<TResult>(
-        Func<CancellationToken, Task<TResult>> operation, CancellationToken token)
+        Func<CancellationToken, Task<TResult>> operation, CancellationToken token, Action? onSend)
     {
         try
         {
-            return await ExecuteOnCurrentSocketAsync(operation, token).ConfigureAwait(false);
+            return await ExecuteOnCurrentSocketAsync(operation, token, onSend).ConfigureAwait(false);
         }
         catch (ValidatingModbusTcpStream.ConnectionRefreshRequiredException) when (_refreshTransport is { } refreshTransport)
         {
@@ -35,18 +35,20 @@ public abstract class RetryModbusTcpClientBase(
             token.ThrowIfCancellationRequested();
             await refreshTransport(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-            return await ExecuteOnCurrentSocketAsync(operation, token).ConfigureAwait(false);
+            return await ExecuteOnCurrentSocketAsync(operation, token, onSend).ConfigureAwait(false);
         }
     }
 
     private async Task<TResult> ExecuteOnCurrentSocketAsync<TResult>(
-        Func<CancellationToken, Task<TResult>> operation, CancellationToken token)
+        Func<CancellationToken, Task<TResult>> operation, CancellationToken token, Action? onSend)
     {
         var socket = _tcpClient?.Client;
         using var stopMonitoring = NeedsEndOfStreamDetection && socket is not null
             ? new CancellationTokenSource()
             : null;
         var monitor = stopMonitoring is null ? Task.CompletedTask : MonitorEndOfStreamAsync(socket!, stopMonitoring.Token);
+        var responseStream = _responseStream;
+        if (responseStream is not null) responseStream.OnSend = onSend;
         try
         {
             return await operation(token).ConfigureAwait(false);
@@ -63,6 +65,7 @@ public abstract class RetryModbusTcpClientBase(
         }
         finally
         {
+            if (responseStream is not null) responseStream.OnSend = null;
             if (stopMonitoring is not null)
             {
                 await stopMonitoring.CancelAsync().ConfigureAwait(false);
@@ -143,6 +146,7 @@ public abstract class RetryModbusTcpClientBase(
 
     protected TcpClient CreateTcpClient(int connectTimeout, IPEndPoint remoteEndpoint)
     {
+        ThrowIfInsideCallback();
         using var connectionLock = AsyncLocker.Lock(ReconnectCancellationToken);
         ThrowIfReconnectCanceled();
         var newClient = OpenTcpClientAsync(TimeSpan.FromMilliseconds(connectTimeout), remoteEndpoint, ReconnectCancellationToken)
@@ -156,6 +160,7 @@ public abstract class RetryModbusTcpClientBase(
         (int Read, int Write) ioTimeouts, Action disconnect, Func<TcpClient, ValidatingModbusTcpStream> initialize,
         bool retryPortCollision = false)
     {
+        ThrowIfInsideCallback();
         using var connectionLock = AsyncLocker.Lock(ReconnectCancellationToken);
         ThrowIfReconnectCanceled();
         var timeout = TimeSpan.FromMilliseconds(connectTimeout);

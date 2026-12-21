@@ -235,10 +235,9 @@ public sealed class EditorControlTests
     private static void VerifyPermissionCodeEditor(bool hasPresets, string? originalCode)
     {
         var model = new Permission { Code = originalCode };
-        var resources = new ResourceDictionary
-        {
-            Source = new Uri("/SnowyRiver.Accounts.Modules.Manager;component/Styles/PermissionCodeEditor.xaml", UriKind.Relative),
-        };
+        // Use WPF's compiled component loader when this test runs without an Application instance.
+        var resourceUri = new Uri("/SnowyRiver.Accounts.Modules.Manager;component/Styles/PermissionCodeEditor.xaml", UriKind.Relative);
+        var resources = Assert.IsType<ResourceDictionary>(Application.LoadComponent(resourceUri));
         var input = new ContentControl
         {
             DataContext = new { Model = model, AvailablePermissionCodes = hasPresets ? new[] { "WRITE", "legacy.code" } : null },

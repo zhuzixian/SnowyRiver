@@ -8,6 +8,77 @@ public class VirtualSerialPortTests
 {
     [Fact]
     [Trait("Category", "Hardware")]
+    public async Task ReadExistingPreservesAllBytesAfterStrictUtf8DecodingFails()
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        using var peer = new NativeSerialPort("COM4", 115200) { WriteTimeout = 1000 };
+        using var port = new SerialPort("COM3", 115200)
+        {
+            Encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true),
+            ReadTimeout = 1000
+        };
+        peer.Open();
+        port.Open();
+
+        byte[] input = [(byte)'A', 0xff, (byte)'B'];
+        peer.Write(input, 0, input.Length);
+        while (port.BytesToRead < input.Length) await Task.Delay(1, token);
+        Assert.Throws<DecoderFallbackException>(() => port.ReadExisting());
+
+        var received = new byte[input.Length];
+        var offset = 0;
+        while (offset < received.Length)
+            offset += await port.ReadAsync(received, offset, received.Length - offset, token);
+        Assert.Equal(input, received);
+        Assert.Equal(0, port.BytesToRead);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Hardware")]
+    public async Task ReadExistingResumesTimedOutLineIncludingASplitUtf8Character(bool useAsync)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        using var peer = new NativeSerialPort("COM4", 115200) { Encoding = Encoding.UTF8, WriteTimeout = 1000 };
+        using var port = new SerialPort("COM3", 115200) { Encoding = Encoding.UTF8, ReadTimeout = 150, NewLine = "\n" };
+        peer.Open();
+        port.Open();
+
+        var prefix = Encoding.UTF8.GetBytes("前缀😀");
+        var split = prefix.Length - 2;
+        peer.Write(prefix, 0, split);
+        while (port.BytesToRead < split) await Task.Delay(1, token);
+        if (useAsync) await Assert.ThrowsAsync<TimeoutException>(() => port.ReadLineAsync(token));
+        else Assert.Throws<TimeoutException>(() => port.ReadLine());
+
+        Assert.Equal("前缀", port.ReadExisting());
+        Assert.Equal(2, port.BytesToRead);
+
+        peer.Write(prefix, split, prefix.Length - split);
+        peer.Write("尾");
+        while (port.BytesToRead < 2 + 2 + Encoding.UTF8.GetByteCount("尾")) await Task.Delay(1, token);
+        Assert.Equal("😀尾", port.ReadExisting());
+        Assert.Empty(port.ReadExisting());
+
+        await SendPartialLine(port, peer, "原始", token);
+        if (useAsync) await Assert.ThrowsAsync<TimeoutException>(() => port.ReadLineAsync(token));
+        else Assert.Throws<TimeoutException>(() => port.ReadLine());
+        var originalBytes = Encoding.UTF8.GetBytes("原始");
+        var bytes = new byte[originalBytes.Length];
+        Assert.Equal(bytes.Length, useAsync
+            ? await port.ReadAsync(bytes, 0, bytes.Length, token)
+            : port.Read(bytes, 0, bytes.Length));
+        Assert.Equal(originalBytes, bytes);
+        Assert.Empty(port.ReadExisting());
+    }
+
+    [Fact]
+    [Trait("Category", "Hardware")]
     public async Task Com3ClosesWhileDiscardingAnOversizedLineAndCanReopen()
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -91,7 +162,7 @@ public class VirtualSerialPortTests
         port.ReadTimeout = 0;
         await SendPartialLine(port, peer, "超时前", token);
         Assert.Throws<TimeoutException>(() => port.ReadLine());
-        Assert.Equal(0, port.BytesToRead);
+        Assert.Equal(port.Encoding.GetByteCount("超时前"), port.BytesToRead);
 
         port.ReadTimeout = 1000;
         peer.WriteLine("接着读");

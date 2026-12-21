@@ -21,7 +21,7 @@ public class XpsMergerTest
     public async Task FailedMergePreservesInputPositionForRetry()
     {
         var token = TestContext.Current.CancellationToken;
-        using var valid = new MemoryStream(await File.ReadAllBytesAsync(Path.Combine("Assets", "test1.xps"), token));
+        using var valid = new MemoryStream(await ReadFixtureAsync("test1.xps", token));
         using var malformed = new MemoryStream([1, 2, 3]);
         valid.Position = 19;
         malformed.Position = 1;
@@ -40,8 +40,8 @@ public class XpsMergerTest
     public async Task ConcurrentFailedMergesCanRetryWithSharedOriginalStreams()
     {
         var token = TestContext.Current.CancellationToken;
-        var first = await File.ReadAllBytesAsync(Path.Combine("Assets", "test1.xps"), token);
-        var second = await File.ReadAllBytesAsync(Path.Combine("Assets", "test2.xps"), token);
+        var first = await ReadFixtureAsync("test1.xps", token);
+        var second = await ReadFixtureAsync("test2.xps", token);
         var padded = new byte[first.Length + 24];
         first.CopyTo(padded, 12);
         using var segment = new MemoryStream(padded, 12, first.Length, writable: false, publiclyVisible: true);
@@ -105,7 +105,7 @@ public class XpsMergerTest
     public async Task MergedStreamCanBeCopiedFromItsInitialPosition()
     {
         var token = TestContext.Current.CancellationToken;
-        using var source = new MemoryStream(await File.ReadAllBytesAsync(Path.Combine("Assets", "test1.xps"), token));
+        using var source = new MemoryStream(await ReadFixtureAsync("test1.xps", token));
         using var merged = XpsMerger.Merge([source]);
         using var copied = new MemoryStream();
         Assert.Equal(0, merged.Position);
@@ -117,15 +117,17 @@ public class XpsMergerTest
     [WpfFact]
     public async Task TestMergeXpsBytes()
     {
-        const string basePath = "Assets";
         var token = TestContext.Current.CancellationToken;
-        var bytes1 = await File.ReadAllBytesAsync(Path.Combine(basePath, "test1.xps"), token);
-        var bytes2 = await File.ReadAllBytesAsync(Path.Combine(basePath, "test2.xps"), token);
+        var bytes1 = await ReadFixtureAsync("test1.xps", token);
+        var bytes2 = await ReadFixtureAsync("test2.xps", token);
         var mergedBytes = XpsMerger.Merge([bytes1, bytes2]);
         Assert.NotNull(mergedBytes);
         using var merged = new MemoryStream(mergedBytes);
         Assert.Equal(2, CountDocuments(merged));
     }
+
+    private static Task<byte[]> ReadFixtureAsync(string name, CancellationToken cancellationToken)
+        => File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "Assets", name), cancellationToken);
 
     private static int CountDocuments(Stream stream)
     {

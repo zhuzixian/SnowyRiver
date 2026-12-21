@@ -102,7 +102,7 @@ public class AccountsDbContextBase<TUser, TRole, TTeam, TPermission,
     {
         b.ToTable(DbTablePrefix + "Teams", DbSchema);
         b.HasKey(x => x.Id);
-        b.Property(x => x.Name).IsRequired().HasMaxLength(64);
+        b.Property(x => x.Name).IsRequired().HasMaxLength(64).IsConcurrencyToken();
         b.HasMany(e => e.Users).WithMany(e => e.Teams)
             .UsingEntity(DbTablePrefix + "UserTeams",
                 r => r.HasOne(typeof(TUser)).WithMany().HasForeignKey("UserId").HasPrincipalKey(nameof(User.Id)),

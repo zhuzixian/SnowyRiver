@@ -803,6 +803,49 @@ public sealed class EditorSaveTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SavingATeamThatChangedAfterTheEditorReadItPreservesTheOtherEditorsCommit()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var firstNavigation = new EditorNavigation();
+        var secondNavigation = new EditorNavigation();
+        var first = new TeamEditor(Factory);
+        var second = new TeamEditor(Factory);
+        first.OnNavigatedTo(firstNavigation.CreateContext(new TeamModel { Id = _teamId, Name = "original team" }));
+        second.OnNavigatedTo(secondNavigation.CreateContext(new TeamModel { Id = _teamId, Name = "original team" }));
+        first.Model.Name = "first edit";
+        second.Model.Name = "second edit";
+
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+        _interceptor.BeforeSave = saveToken =>
+        {
+            if (Interlocked.Increment(ref attempts) != 1) return Task.CompletedTask;
+            writing.TrySetResult();
+            return resume.Task.WaitAsync(saveToken);
+        };
+
+        var firstSave = first.SaveForTestAsync(token);
+        try
+        {
+            await writing.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            await second.SaveForTestAsync(token).WaitAsync(TimeSpan.FromSeconds(5), token);
+            Assert.Equal(1, secondNavigation.BackCount);
+        }
+        finally
+        {
+            resume.TrySetResult();
+            await firstSave.WaitAsync(TimeSpan.FromSeconds(5), token);
+            _interceptor.BeforeSave = null;
+        }
+
+        Assert.Equal(0, firstNavigation.BackCount);
+        Assert.Equal(Resources.ResourceManager.GetString("EditorSaveConflict"), first.SaveMessage);
+        Assert.Equal("first edit", first.Model.Name);
+        Assert.Equal("second edit", (await ReadAsync<TeamEntity>(token)).Name);
+    }
+
+    [Fact]
     public async Task SavingAMissingTeamKeepsTheEditorOpen()
     {
         var token = TestContext.Current.CancellationToken;

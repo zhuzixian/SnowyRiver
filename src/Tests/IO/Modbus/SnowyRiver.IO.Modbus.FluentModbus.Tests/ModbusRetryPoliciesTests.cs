@@ -19,7 +19,7 @@ public class ModbusRetryPoliciesTests
             retries++;
             return TimeSpan.Zero;
         }, () => reconnects++);
-        var client = new RetryModbusRtuClient(new ModbusRtuClientOptions(), policy, transport);
+        var client = new RetryModbusRtuClient(new ModbusRtuClientOptions(), policy, transport) { CallbackRetryPolicy = policy };
         Exception transportError = transportWasClosed
             ? new ObjectDisposedException(nameof(transport))
             : new IOException("Simulated transport failure after cancellation.");
@@ -47,7 +47,7 @@ public class ModbusRetryPoliciesTests
             caller.Cancel();
             return TimeSpan.Zero;
         }, () => reconnects++);
-        var client = new RetryModbusRtuClient(new ModbusRtuClientOptions(), policy, transport);
+        var client = new RetryModbusRtuClient(new ModbusRtuClientOptions(), policy, transport) { CallbackRetryPolicy = policy };
 
         var cancellation = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ExecuteAsync(_ =>
             Task.FromException(new IOException("Simulated transport failure.")), cancellationToken: caller.Token));
@@ -71,7 +71,7 @@ public class ModbusRetryPoliciesTests
                 throw new IOException("Simulated reconnect failure.");
             }
         });
-        var client = new RetryModbusRtuClient(new ModbusRtuClientOptions(), policy, transport);
+        var client = new RetryModbusRtuClient(new ModbusRtuClientOptions(), policy, transport) { CallbackRetryPolicy = policy };
         var attempts = 0;
 
         await client.ExecuteAsync(_ => ++attempts == 1

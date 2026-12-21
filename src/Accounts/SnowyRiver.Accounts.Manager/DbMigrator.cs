@@ -43,6 +43,12 @@ public class DbMigrator
         if (setup is not (InitialCredentialSetup.CreateFirstAccount or InitialCredentialSetup.ReplaceLegacyPassword))
             throw new ArgumentOutOfRangeException(nameof(setup));
 
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!dbContext.ChangeTracker.AutoDetectChangesEnabled)
+            dbContext.ChangeTracker.DetectChanges();
+        if (dbContext.ChangeTracker.HasChanges())
+            throw new InvalidOperationException("Setting initial credentials requires a database context with no pending changes.");
+
         await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
         var creating = setup == InitialCredentialSetup.CreateFirstAccount;
         User user;
@@ -73,6 +79,8 @@ public class DbMigrator
             cancellationToken.ThrowIfCancellationRequested();
             user.PasswordSalt = PasswordHelper.CreateSalt();
             user.Password = PasswordHelper.CreatePassword(newPassword, user.PasswordSalt);
+            if (!dbContext.ChangeTracker.AutoDetectChangesEnabled)
+                dbContext.ChangeTracker.DetectChanges();
             await dbContext.SaveChangesAsync(acceptAllChangesOnSuccess: false, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }

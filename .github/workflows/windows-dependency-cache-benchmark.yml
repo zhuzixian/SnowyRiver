@@ -141,6 +141,29 @@ jobs:
       - name: Run the non-hardware regression suite
         working-directory: src
         run: dotnet test SnowyRiver.slnx --configuration Release --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware'
+      - name: Repeat the Modbus TCP stress regression
+        if: matrix.scenario.name == 'Cold A'
+        working-directory: src
+        run: |
+          $project = 'Tests/IO/Modbus/SnowyRiver.IO.Modbus.FluentModbus.Tests/SnowyRiver.IO.Modbus.FluentModbus.Tests.csproj'
+          $assembly = (dotnet msbuild $project -p:Configuration=Release -getProperty:TargetPath).Trim()
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $assembly -PathType Leaf)) { throw 'Missing Modbus test assembly.' }
+          $runnerArgs = @('-noLogo', '-noColor', '-noAutoReporters', '-preEnumerateTheories', '-trait-', 'Category=Hardware')
+          $discovery = dotnet $assembly @runnerArgs -list full/json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $test = @((($discovery -join "`n") | ConvertFrom-Json) | Where-Object {
+            $_.DisplayName -like '*.ConcurrentCloseKeepsRequestsAndRepliesOnTheirOwnConnection(rtuOverTcp: False)'
+          })
+          if ($test.Count -ne 1) { throw 'Expected exactly one TCP stress case.' }
+          $report = Join-Path $env:RUNNER_TEMP 'tcp-stress.xml'
+          for ($round = 1; $round -le 30; $round++) {
+            dotnet $assembly @runnerArgs -id $test[0].ID -result-xml $report
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            [xml]$xml = Get-Content -Raw -LiteralPath $report
+            $executed = $xml.SelectNodes('//test')
+            if ($executed.Count -ne 1 -or $executed[0].result -ne 'Pass') { throw "TCP stress round $round did not pass exactly one test." }
+          }
+          Write-Host 'TCP_STRESS_VERIFIED 30 repetitions'
       - name: Upload manifest and isolation evidence
         if: always()
         uses: actions/upload-artifact@v4

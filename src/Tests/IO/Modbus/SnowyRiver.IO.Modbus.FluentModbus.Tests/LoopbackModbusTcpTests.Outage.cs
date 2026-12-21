@@ -45,7 +45,7 @@ public partial class LoopbackModbusTcpTests
         var token = deadline.Token;
         using var requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         var requests = new ConcurrentQueue<(ModbusFunctionCode Function, ushort Address)>();
-        using var initial = new OutageServer(rtuOverTcp, 0, requests, stopAfterWrite: true);
+        await using var initial = new OutageServer(rtuOverTcp, 0, requests, stopAfterWrite: true);
         OutageServer? recovered = null;
         var probe = new OutageRetryProbe();
         RetryModbusTcpClientBase client = null!;
@@ -144,11 +144,12 @@ public partial class LoopbackModbusTcpTests
             var protocol = rtuOverTcp ? "RTU over TCP" : "Modbus TCP";
             TestContext.Current.TestOutputHelper?.WriteLine($"{protocol} {scenario}: {probe.Describe()}");
             client.Close();
-            recovered?.Dispose();
+            if (recovered is not null)
+                await recovered.DisposeAsync();
         }
     }
 
-    private sealed class OutageServer : IDisposable
+    private sealed class OutageServer : IAsyncDisposable
     {
         private readonly ModbusServer _server;
         private int _appliedWrites;
@@ -204,11 +205,11 @@ public partial class LoopbackModbusTcpTests
             }
         }
 
-        public void Dispose()
+        public async ValueTask DisposeAsync()
         {
-            _server.Stop();
-            _server.Dispose();
-            Connections.Dispose();
+            using (Connections)
+            using (_server)
+                await StopLoopbackServerAsync(_server, Connections);
         }
     }
 

@@ -1,0 +1,152 @@
+name: Windows dependency cache benchmark
+
+on:
+  push:
+    branches: [codex/windows-dependency-cache-benchmark]
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    name: Seed isolated dependency cache
+    runs-on: windows-latest
+    outputs:
+      key: ${{ steps.key.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Configure isolated dependency storage
+        id: key
+        working-directory: src
+        env:
+          INPUTS: ${{ hashFiles('**/*.*proj', '**/*.props', '**/*.targets', '**/*.slnx', '**/*.sln', '**/nuget.config', '**/packages.lock.json', '**/global.json', '.gitmodules') }}
+        run: |
+          $sdk = (dotnet --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or !$sdk -or !$env:ImageVersion -or !$env:INPUTS) { throw 'Missing dependency cache inputs.' }
+          "NUGET_PACKAGES=$(Join-Path $env:RUNNER_TEMP 'snowyriver-ci-nuget')" >> $env:GITHUB_ENV
+          "NUGET_HTTP_CACHE_PATH=$(Join-Path $env:RUNNER_TEMP 'snowyriver-ci-http')" >> $env:GITHUB_ENV
+          "value=bench-nuget-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:RUNNER_OS-$env:RUNNER_ARCH-$($env:ImageOS)-$($env:ImageVersion)-$sdk-Release-$env:INPUTS" >> $env:GITHUB_OUTPUT
+          Write-Host "MEASURED_ENVIRONMENT $($env:ImageOS) $($env:ImageVersion) $sdk Release"
+      - name: Resolve NuGet dependencies
+        working-directory: src
+        run: dotnet restore SnowyRiver.slnx
+      - name: Record dependency graph and package hashes
+        run: python -B .github/scripts/dependency-cache-benchmark.py seed
+      - name: Save dependency package cache
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ steps.key.outputs.value }}
+      - name: Upload baseline manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: original-dependency-manifest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dependency-manifest.json
+          retention-days: 7
+          if-no-files-found: error
+
+  verify:
+    name: ${{ matrix.scenario.name }}
+    needs: seed
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - {name: Cold A, mode: cold}
+          - {name: Cache hit A, mode: warm}
+          - {name: Cold B, mode: cold}
+          - {name: Cache hit B, mode: warm}
+          - {name: Dependency changed, mode: changed}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Change one declared dependency
+        if: matrix.scenario.mode == 'changed'
+        run: |
+          $file = 'src/Directory.Packages.props'
+          $before = 'Include="FluentValidation" Version="12.2.0"'
+          $after = 'Include="FluentValidation" Version="12.1.1"'
+          $original = Get-Content -LiteralPath $file -Raw
+          if (!$original.Contains($before)) { throw 'Missing dependency version for the benchmark.' }
+          $original.Replace($before, $after) | Set-Content -LiteralPath $file -Encoding utf8BOM -NoNewline
+      - name: Configure isolated dependency storage
+        id: key
+        working-directory: src
+        env:
+          MODE: ${{ matrix.scenario.mode }}
+          BASE_KEY: ${{ needs.seed.outputs.key }}
+          INPUTS: ${{ hashFiles('**/*.*proj', '**/*.props', '**/*.targets', '**/*.slnx', '**/*.sln', '**/nuget.config', '**/packages.lock.json', '**/global.json', '.gitmodules') }}
+        run: |
+          $sdk = (dotnet --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or !$sdk -or !$env:ImageVersion -or !$env:INPUTS) { throw 'Missing dependency cache inputs.' }
+          $packageFolder = Join-Path $env:RUNNER_TEMP 'snowyriver-ci-nuget'
+          if (Test-Path -LiteralPath $packageFolder) { throw 'The benchmark package folder already exists.' }
+          "NUGET_PACKAGES=$packageFolder" >> $env:GITHUB_ENV
+          "NUGET_HTTP_CACHE_PATH=$(Join-Path $env:RUNNER_TEMP 'snowyriver-ci-http')" >> $env:GITHUB_ENV
+          $prefix = "bench-nuget-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:RUNNER_OS-$env:RUNNER_ARCH-$($env:ImageOS)-$($env:ImageVersion)-$sdk-Release-"
+          if (!$env:BASE_KEY.StartsWith($prefix)) { throw 'Benchmark runner or SDK differs from the baseline.' }
+          $key = "$prefix$env:INPUTS"
+          if (($key -eq $env:BASE_KEY) -eq ($env:MODE -eq 'changed')) { throw 'The cache key did not reflect the dependency change.' }
+          "value=$key" >> $env:GITHUB_OUTPUT
+          Write-Host "MEASURED_ENVIRONMENT $($env:ImageOS) $($env:ImageVersion) $sdk Release"
+      - name: Restore dependency package cache
+        id: restore
+        if: matrix.scenario.mode != 'cold'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: ${{ steps.key.outputs.value }}
+      - name: Assert dependency cache result
+        env:
+          MODE: ${{ matrix.scenario.mode }}
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          $packagesExist = (Test-Path -LiteralPath $env:NUGET_PACKAGES) -and @(Get-ChildItem -LiteralPath $env:NUGET_PACKAGES).Count -gt 0
+          if ($env:MODE -eq 'warm') {
+            if ($env:CACHE_HIT -ne 'true' -or !$packagesExist) { throw 'Expected an exact cache hit with extracted packages.' }
+          } elseif ($env:CACHE_HIT -eq 'true' -or $packagesExist) {
+            throw 'Expected empty dependency storage before cold restore.'
+          }
+          Write-Host "DEPENDENCY_CACHE_RESULT $env:MODE exact=$($env:CACHE_HIT -eq 'true') packages=$packagesExist"
+      - name: Resolve NuGet dependencies
+        working-directory: src
+        run: dotnet restore SnowyRiver.slnx
+      - name: Download baseline manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: original-dependency-manifest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dependency-baseline
+      - name: Verify dependency graph and package hashes
+        env:
+          MODE: ${{ matrix.scenario.mode }}
+        run: python -B .github/scripts/dependency-cache-benchmark.py $env:MODE
+      - name: Build from resolved dependencies
+        working-directory: src
+        run: dotnet build SnowyRiver.slnx --configuration Release --no-restore
+      - name: Compare isolated, reordered and empty-directory tests
+        working-directory: src
+        run: python -B ../.github/scripts/test-isolation.py --configuration Release --output (Join-Path $env:RUNNER_TEMP 'test-isolation')
+      - name: Run the non-hardware regression suite
+        working-directory: src
+        run: dotnet test SnowyRiver.slnx --configuration Release --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware'
+      - name: Upload manifest and isolation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-cache-evidence-${{ github.run_attempt }}-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/dependency-manifest.json
+            ${{ runner.temp }}/test-isolation
+          retention-days: 7

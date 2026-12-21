@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="Xunit.StaFact" />
     <PackageReference Include="xunit.v3.mtp-off" />
     <PackageReference Include="xunit.runner.visualstudio">
       <PrivateAssets>all</PrivateAssets>
@@ -23,6 +24,7 @@
     <ProjectReference Include="..\..\SnowyRiver.Demo.WPF\SnowyRiver.Demo.WPF.csproj" />
     <ProjectReference Include="..\..\..\..\..\WPF\SnowyRiver.WPF.MaterialDesignInPrism\SnowyRiver.WPF.MaterialDesignInPrism.csproj" />
     <ProjectReference Include="..\..\..\..\..\WPF\SnowyRiver.WPF.MarkupExtension\SnowyRiver.WPF.MarkupExtension.csproj" />
+    <ProjectReference Include="..\..\..\..\..\WPF\SnowyRiver.WPF\SnowyRiver.WPF.csproj" />
   </ItemGroup>
 
 </Project>

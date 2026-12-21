@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Sockets;
 using FluentModbus;
 using SnowyRiver.Modbus.FluentModbus;
@@ -48,13 +49,16 @@ public partial class LoopbackModbusTcpTests
         await using var initial = new OutageServer(rtuOverTcp, 0, requests, stopAfterWrite: true);
         OutageServer? recovered = null;
         var probe = new OutageRetryProbe();
+        var stopAfterDialStarts = scenario is OutageScenario.CancelAfterDialStarts or OutageScenario.CloseAfterDialStarts;
         RetryModbusTcpClientBase client = null!;
         var policy = ModbusRetryPolicies.CreateWithReconnect(RetryDelays.Length, probe.Schedule, () => probe.Connect(client));
         using var tcpTransport = rtuOverTcp ? null : new ModbusTcpClient { ConnectTimeout = 800 };
         using var rtuTransport = rtuOverTcp ? new ModbusRtuOverTcpClient { ConnectTimeout = 800 } : null;
         client = rtuOverTcp
             ? new RetryModbusRtuOverTcpClient(CreateOptions(initial.Connections), policy, rtuTransport!)
-            : new RetryModbusTcpClient(CreateOptions(initial.Connections), policy, tcpTransport!);
+                { ConnectSocketAsync = probe.ConnectSocketAsync }
+            : new RetryModbusTcpClient(CreateOptions(initial.Connections), policy, tcpTransport!)
+                { ConnectSocketAsync = probe.ConnectSocketAsync };
 
         try
         {
@@ -64,6 +68,8 @@ public partial class LoopbackModbusTcpTests
             Assert.Equal(1, initial.AppliedWrites);
             Assert.Equal(UnconfirmedValue, initial.SavedValue);
             Assert.Empty(probe.Attempts);
+            if (stopAfterDialStarts)
+                probe.HoldNextDial();
             var pending = client.ReadHoldingRegistersAsync<ushort>(OutageUnit, UnconfirmedAddress, 1, requestCancellation.Token);
 
             if (scenario == OutageScenario.RecoverOnLastRetry)
@@ -82,12 +88,11 @@ public partial class LoopbackModbusTcpTests
             }
             else
             {
-                var stopAfterDialStarts = scenario is OutageScenario.CancelAfterDialStarts or OutageScenario.CloseAfterDialStarts;
                 var close = scenario is OutageScenario.CloseDuringDelay or OutageScenario.CloseAfterDialStarts;
-                var checkpoint = stopAfterDialStarts ? probe.FirstDial.Task : probe.SecondDelay.Task;
+                var checkpoint = stopAfterDialStarts ? probe.HeldDialStarted.Task : probe.SecondDelay.Task;
                 await checkpoint.WaitAsync(token);
-                // Allow the announced socket dial or retry delay to begin.
-                await Task.Delay(60, token);
+                if (!stopAfterDialStarts)
+                    await Task.Delay(60, token);
                 var elapsed = Stopwatch.StartNew();
                 if (close)
                     await Task.Run(client.Close, token).WaitAsync(TimeSpan.FromMilliseconds(450), token);
@@ -98,7 +103,9 @@ public partial class LoopbackModbusTcpTests
                 elapsed.Stop();
                 Assert.True(elapsed.Elapsed < TimeSpan.FromMilliseconds(450), elapsed.Elapsed.ToString());
                 TestContext.Current.TestOutputHelper?.WriteLine($"stop latency={elapsed.Elapsed.TotalMilliseconds:F1} ms");
-                probe.AssertAttempts(1, finalSucceeded: false, allowCanceledDial: stopAfterDialStarts);
+                probe.AssertAttempts(1, finalSucceeded: false, expectCanceledDial: stopAfterDialStarts);
+                if (stopAfterDialStarts)
+                    await probe.HeldDialCanceled.Task.WaitAsync(TimeSpan.FromMilliseconds(450), token);
 
                 recovered = new OutageServer(rtuOverTcp, initial.Connections.Port, requests, initial.SavedValue);
                 await Task.Delay(RetryDelays[1] + RetryDelays[2], token);
@@ -216,10 +223,32 @@ public partial class LoopbackModbusTcpTests
     private sealed class OutageRetryProbe
     {
         private long _scheduledAt;
+        private int _holdNextDial;
         public ConcurrentQueue<(TimeSpan Waited, TimeSpan DialDuration, Exception? Failure)> Attempts { get; } = new();
-        public TaskCompletionSource FirstDial { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource HeldDialStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource HeldDialCanceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource SecondDelay { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource LastDelay { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void HoldNextDial() => Interlocked.Exchange(ref _holdNextDial, 1);
+
+        public ValueTask ConnectSocketAsync(TcpClient client, IPEndPoint endpoint, CancellationToken token) =>
+            Interlocked.Exchange(ref _holdNextDial, 0) == 0 ? client.ConnectAsync(endpoint, token) : WaitForCancellationAsync(token);
+
+        private async ValueTask WaitForCancellationAsync(CancellationToken token)
+        {
+            var pending = Task.Delay(Timeout.InfiniteTimeSpan, token);
+            HeldDialStarted.SetResult();
+            try
+            {
+                await pending;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                HeldDialCanceled.SetResult();
+                throw;
+            }
+        }
 
         public TimeSpan Schedule(int attempt)
         {
@@ -235,7 +264,6 @@ public partial class LoopbackModbusTcpTests
         {
             var started = Stopwatch.GetTimestamp();
             var waited = Stopwatch.GetElapsedTime(_scheduledAt, started);
-            FirstDial.TrySetResult();
             try
             {
                 client.Connect();
@@ -248,7 +276,7 @@ public partial class LoopbackModbusTcpTests
             }
         }
 
-        public void AssertAttempts(int expectedCount, bool finalSucceeded, bool allowCanceledDial = false)
+        public void AssertAttempts(int expectedCount, bool finalSucceeded, bool expectCanceledDial = false)
         {
             var attempts = Attempts.ToArray();
             Assert.Equal(expectedCount, attempts.Length);
@@ -259,9 +287,10 @@ public partial class LoopbackModbusTcpTests
                     $"Before dial {index + 1}, expected {RetryDelays[index].TotalMilliseconds:F0} ms, observed {waited.TotalMilliseconds:F1} ms.");
                 if (finalSucceeded && index == attempts.Length - 1)
                     Assert.Null(failure);
+                else if (expectCanceledDial)
+                    Assert.IsAssignableFrom<OperationCanceledException>(failure);
                 else
-                    Assert.True(failure is SocketException or TimeoutException ||
-                        (allowCanceledDial && failure is OperationCanceledException), failure?.ToString());
+                    Assert.True(failure is SocketException or TimeoutException, failure?.ToString());
             }
         }
 

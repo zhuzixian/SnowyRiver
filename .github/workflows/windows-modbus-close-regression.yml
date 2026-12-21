@@ -1,0 +1,109 @@
+name: Windows Modbus close regression
+
+on:
+  push:
+    branches: [codex/modbus-close-regression-matrix]
+
+permissions:
+  contents: read
+
+env:
+  MODBUS_PROJECT: Tests/IO/Modbus/SnowyRiver.IO.Modbus.FluentModbus.Tests/SnowyRiver.IO.Modbus.FluentModbus.Tests.csproj
+
+jobs:
+  original:
+    name: Reproduce the original RTU fixture shutdown
+    runs-on: windows-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5b420f723d33a562b77796a1ebb249c5a4b09255
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Check the pending accept before the fix
+        run: |
+          $file = Join-Path (Split-Path $env:MODBUS_PROJECT -Parent) 'LoopbackModbusTcpTests.cs'
+          $code = (Get-Content -Raw -LiteralPath $file).Replace("`r`n", "`n")
+          $before = "        server.Start(port);`n        try`n        {`n"
+          if ($code.Split($before, [StringSplitOptions]::None).Count -ne 2) { throw 'Cannot identify the original RTU fixture.' }
+          $after = @'
+                  try
+                  {
+                      port.Open();
+                      var previousRead = port.ReadAsync(new byte[1], 0, 1, deadline.Token);
+                      Assert.False(previousRead.IsCompleted);
+                      port.Close();
+                      server.Start(port);
+                      await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                          previousRead.WaitAsync(TimeSpan.FromSeconds(2), deadline.Token));
+          '@ + "`n"
+          $code.Replace($before, $after) | Set-Content -LiteralPath $file -Encoding utf8 -NoNewline
+          $output = dotnet test $env:MODBUS_PROJECT --configuration Release -p:IsTestingPlatformApplication=false --filter 'FullyQualifiedName~RtuOverTcpReconnectDoesNotReplayEarlierRequests'
+          $status = $LASTEXITCODE
+          $output | Write-Host
+          if ($status -eq 0 -or ($output -join "`n") -notmatch 'Actual:\s+typeof\(System\.TimeoutException\)') {
+            throw 'The original fixture did not reproduce the pending-accept timeout.'
+          }
+          Write-Host 'ORIGINAL_RTU_FIXTURE_ACCEPT_TIMED_OUT'
+          exit 0
+
+  repeat:
+    name: ${{ matrix.runner-name }}
+    runs-on: windows-latest
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        runner-name: [Windows runner A, Windows runner B]
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Restore and build once
+        run: |
+          dotnet --version
+          dotnet restore SnowyRiver.slnx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build SnowyRiver.slnx --configuration Release --no-restore
+          exit $LASTEXITCODE
+      - name: Repeat loopback and raw-listener client tests three times
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'modbus-results'
+          $filter = '(FullyQualifiedName~LoopbackModbusTcpTests|FullyQualifiedName~RetryModbusTcpClientTests)&Category!=Hardware'
+          for ($round = 1; $round -le 3; $round++) {
+            Write-Host "Starting Modbus round $round"
+            $output = dotnet test $env:MODBUS_PROJECT --configuration Release --no-build --no-restore -p:IsTestingPlatformApplication=false --filter $filter --logger "trx;LogFileName=round-$round.trx" --results-directory $results
+            $status = $LASTEXITCODE
+            if ($status -ne 0 -or ($output -join "`n") -notmatch 'Failed:\s*0, Passed:\s*98, Skipped:\s*0, Total:\s*98') {
+              $output | Write-Host
+              throw "Modbus round $round did not pass exactly 98 cases."
+            }
+            Write-Host "MODBUS_CLOSE_ROUND $round 98 passed, including both protocols"
+          }
+      - name: Compare isolated, reordered and empty-directory tests
+        run: python -B ../.github/scripts/test-isolation.py --configuration Release --output (Join-Path $env:RUNNER_TEMP 'test-isolation')
+      - name: Run the non-hardware regression suite
+        run: dotnet test SnowyRiver.slnx --configuration Release --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware'
+      - name: Upload repeated and isolation test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: modbus-close-evidence-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/modbus-results
+            ${{ runner.temp }}/test-isolation
+          retention-days: 7

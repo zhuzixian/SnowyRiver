@@ -30,13 +30,18 @@ def dependency_manifest():
             archive = package_path / (identity.lower().replace("/", ".") + ".nupkg")
             if identity not in packages:
                 raw_sha = base64.b64encode(sha_file(archive, "sha512")).decode("ascii")
+                if raw_sha != archive.with_suffix(".nupkg.sha512").read_text(encoding="utf-8-sig").strip():
+                    raise ValueError(f"Package {identity} differs from its archive SHA-512 sidecar")
+                metadata = json.loads((package_path / ".nupkg.metadata").read_text(encoding="utf-8-sig"))
                 files = hashlib.sha256()
                 for file in sorted(package_path.rglob("*")):
                     if file.is_file() and file != archive and file.name != ".nupkg.metadata":
                         files.update(file.relative_to(package_path).as_posix().encode("utf-8") + b"\0")
                         files.update(sha_file(file, "sha256"))
-                packages[identity] = {"sha512": raw_sha, "files_sha256": files.hexdigest()}
-            if packages[identity]["sha512"] != expected:
+                packages[identity] = {"archive_sha512": raw_sha, "content_sha512": metadata["contentHash"],
+                                      "files_sha256": files.hexdigest()}
+            # NuGet uses the content hash in the dependency graph, apart from the signed archive hash.
+            if packages[identity]["content_sha512"] != expected:
                 raise ValueError(f"Package {identity} differs from its NuGet assets SHA-512 in {name}")
     if len(projects) != 74 or not packages:
         raise ValueError(f"Unexpected dependency manifest for {len(projects)} projects and {len(packages)} packages")

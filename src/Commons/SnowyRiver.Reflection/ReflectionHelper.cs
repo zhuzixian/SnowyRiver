@@ -153,7 +153,7 @@ public static class ReflectionHelper
     /// <returns></returns>
     private static bool IsManagedAssembly(string file)
     {
-        using var fs = File.OpenRead(file);
+        using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         using PEReader peReader = new PEReader(fs);
         return peReader.HasMetadata && peReader.GetMetadataReader().IsAssembly;
     }

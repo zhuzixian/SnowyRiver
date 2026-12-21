@@ -12,8 +12,11 @@ public sealed class ReflectionHelperTests
         try
         {
             var candidate = Path.Combine(scratch.FullName, "unreadable-candidate.dll");
-            File.WriteAllBytes(candidate, [1, 2, 3]);
-            using var fileLock = lockFile ? File.Open(candidate, FileMode.Open, FileAccess.Read, FileShare.None) : null;
+            using var fileLock = lockFile ? File.Open(candidate, FileMode.CreateNew, FileAccess.Write, FileShare.None) : null;
+            if (fileLock is null)
+                File.WriteAllBytes(candidate, [1, 2, 3]);
+            else
+                fileLock.Write([1, 2, 3]);
 
             var found = ReflectionHelper.GetAllReferencedAssemblies().ToArray();
 

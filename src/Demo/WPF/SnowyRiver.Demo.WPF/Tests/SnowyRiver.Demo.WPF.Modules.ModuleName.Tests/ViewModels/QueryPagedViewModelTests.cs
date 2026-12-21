@@ -559,6 +559,35 @@ public sealed class QueryPagedViewModelTests
     }
 
     [Fact]
+    public void LeavingThePageDefersFilterChangesUntilTheNextNavigation()
+    {
+        var requests = new List<int>();
+        var viewModel = new TestViewModel
+        {
+            Query = (page, _) =>
+            {
+                requests.Add(page);
+                return Task.FromResult(new PagedObservableCollection<int>([page], page, 16, 64));
+            }
+        };
+        var navigation = new NavigationContext(null!, new Uri("List", UriKind.Relative));
+        viewModel.OnNavigatedTo(navigation);
+        var displayed = viewModel.Records;
+
+        viewModel.OnNavigatedFrom(navigation);
+        viewModel.Filter!.PageIndex = 2;
+        viewModel.Filter = new QueryFilter { PageIndex = 3 };
+        viewModel.Filter.StartTime = DateTime.Today.AddDays(-1);
+        viewModel.RefreshCommand!.Execute();
+        Assert.Equal([1], requests);
+        Assert.Same(displayed, viewModel.Records);
+
+        viewModel.OnNavigatedTo(navigation);
+        Assert.Equal([1, 3], requests);
+        Assert.Equal(3, Assert.Single(viewModel.Records!.Items));
+    }
+
+    [Fact]
     public async Task ReplacingTheFilterCancelsItsPendingRead()
     {
         var token = TestContext.Current.CancellationToken;

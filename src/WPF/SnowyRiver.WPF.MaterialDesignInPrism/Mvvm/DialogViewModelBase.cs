@@ -14,7 +14,7 @@ public class DialogViewModelBase : DialogViewModelBase<object>
 
 public abstract class DialogViewModelBase<T> : ViewModelBase, IDialogHostAware, IDialogAware
 {
-    private object? _activeCompletion;
+    private DialogCompletion? _activeCompletion;
 
     public virtual object? IdentifierName { get; set; } = null;
 
@@ -42,19 +42,20 @@ public abstract class DialogViewModelBase<T> : ViewModelBase, IDialogHostAware, 
     {
         if (!CanCompleteDialog(result)) return;
 
-        var completion = new object();
+        var completion = new DialogCompletion();
         try
         {
             SetProperty(ref _activeCompletion, completion, nameof(IsCompletingDialog));
-            if (!ReferenceEquals(_activeCompletion, completion)) return;
+            var token = completion.Token;
+            token.ThrowIfCancellationRequested();
 
             T? value = default;
             if (result == ButtonResult.OK)
-                value = await ConfirmAsync();
+                value = await ConfirmAsync(token);
             else
-                await CancelAsync();
+                await CancelAsync(token);
 
-            if (ReferenceEquals(_activeCompletion, completion))
+            if (!token.IsCancellationRequested && ReferenceEquals(_activeCompletion, completion))
                 Close(new Models.DialogResult<T>(result, value));
         }
         catch (OperationCanceledException)
@@ -66,6 +67,7 @@ public abstract class DialogViewModelBase<T> : ViewModelBase, IDialogHostAware, 
         }
         finally
         {
+            await completion.DisposeAsync();
             if (ReferenceEquals(_activeCompletion, completion))
                 SetProperty(ref _activeCompletion, null, nameof(IsCompletingDialog));
         }
@@ -94,7 +96,11 @@ public abstract class DialogViewModelBase<T> : ViewModelBase, IDialogHostAware, 
 
     public virtual void OnDialogClosed()
     {
-        SetProperty(ref _activeCompletion, null, nameof(IsCompletingDialog));
+        if (_activeCompletion is not { } completion) return;
+
+        completion.Cancel();
+        if (ReferenceEquals(_activeCompletion, completion))
+            SetProperty(ref _activeCompletion, null, nameof(IsCompletingDialog));
     }
 
     public virtual void OnDialogOpened(IDialogParameters parameters)
@@ -113,4 +119,45 @@ public abstract class DialogViewModelBase<T> : ViewModelBase, IDialogHostAware, 
     } = string.Empty;
 
     public DialogCloseListener RequestClose { get; protected set; }
+
+    private sealed class DialogCompletion : IAsyncDisposable
+    {
+        private readonly object _gate = new();
+        private readonly CancellationTokenSource _source = new();
+        private Task? _cancellation;
+        private bool _disposing;
+
+        public CancellationToken Token => _source.Token;
+
+        public void Cancel()
+        {
+            lock (_gate)
+            {
+                if (!_disposing) _cancellation ??= _source.CancelAsync();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Task? cancellation;
+            lock (_gate)
+            {
+                _disposing = true;
+                cancellation = _cancellation;
+            }
+
+            try
+            {
+                if (cancellation is not null) await cancellation.ConfigureAwait(false);
+            }
+            catch (AggregateException ex)
+            {
+                Trace.TraceWarning("Dialog cancellation callback failed ({0}).", ex.GetType().Name);
+            }
+            finally
+            {
+                _source.Dispose();
+            }
+        }
+    }
 }

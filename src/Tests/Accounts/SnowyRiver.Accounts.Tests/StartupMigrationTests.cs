@@ -25,6 +25,36 @@ public sealed class StartupMigrationTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task InitialCredentialsRejectUnrelatedPendingChangesWithoutCommittingThem(bool autoDetectChanges)
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(token);
+        var options = new DbContextOptionsBuilder<AccountsManagerDbContext>().UseSqlite(connection).Options;
+        await using var database = new AccountsManagerDbContext(options);
+        await DbMigrator.MigrateAsync(database, token);
+        var role = new Role { Name = "Original role" };
+        database.Add(role);
+        await database.SaveChangesAsync(token);
+        database.ChangeTracker.AutoDetectChangesEnabled = autoDetectChanges;
+        role.Name = "Pending role edit";
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => DbMigrator.SetInitialCredentialsAsync(database,
+            InitialCredentialSetup.CreateFirstAccount, null, "temporary setup password", token));
+        Assert.Equal("Pending role edit", role.Name);
+        Assert.Equal(EntityState.Modified, database.Entry(role).State);
+
+        await using var verification = new AccountsManagerDbContext(options);
+        Assert.Empty(await verification.Users.ToListAsync(token));
+        Assert.Equal("Original role", (await verification.Set<Role>().SingleAsync(token)).Name);
+        await database.SaveChangesAsync(token);
+        Assert.True(await DbMigrator.SetInitialCredentialsAsync(database, InitialCredentialSetup.CreateFirstAccount,
+            null, "temporary setup password", token));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task CancelledInitialCredentialsRollBackBeforeConcurrentRetry(bool replacing)
     {
         var token = TestContext.Current.CancellationToken;

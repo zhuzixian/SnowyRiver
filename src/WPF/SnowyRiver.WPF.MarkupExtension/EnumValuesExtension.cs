@@ -68,6 +68,6 @@ public class EnumValuesExtension : System.Windows.Markup.MarkupExtension
         if (_enumType is null)
             throw new InvalidOperationException("The EnumType must be specified.");
 
-        return EnumBindingHelper.GetValues(_enumType, IncludeNullItem);
+        return EnumBindingHelper.GetValues(_enumType, IncludeNullItem, copy: true);
     }
 }

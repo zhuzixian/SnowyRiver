@@ -6,13 +6,20 @@ public class InjectionPumpPistonPositionConverter : IMultiValueConverter
 {
     public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
     {
-        var top = 0d;
-        if (values is [double height, double pistonSize, double minimum, double maximum, double value, ..])
+        if (values is not [double height, double pistonSize, double minimum, double maximum, double value, ..] ||
+            !double.IsFinite(height) || !double.IsFinite(pistonSize) || !double.IsFinite(minimum) ||
+            !double.IsFinite(maximum) || !double.IsFinite(value) ||
+            pistonSize < 0 || height <= pistonSize || maximum <= minimum)
         {
-            top =  (height - pistonSize) / (maximum - minimum) * value;
+            return 0d;
         }
 
-        return top;
+        var position = Math.Clamp(value, minimum, maximum);
+        var range = maximum - minimum;
+        var fraction = double.IsFinite(range)
+            ? (position - minimum) / range
+            : (position / 2 - minimum / 2) / (maximum / 2 - minimum / 2);
+        return (height - pistonSize) * fraction;
     }
 
     public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)

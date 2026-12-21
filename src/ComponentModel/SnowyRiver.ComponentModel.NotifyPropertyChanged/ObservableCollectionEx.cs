@@ -10,8 +10,13 @@ public class ObservableCollectionEx<T> : ObservableCollection<T>
     private static readonly PropertyChangedEventArgs CountNotification = new(nameof(Count));
     private static readonly PropertyChangedEventArgs IndexerNotification = new("Item[]");
     private readonly List<BulkOperationDisposable> _bulkOperations = [];
-    private NotifyCollectionChangedEventArgs? _pendingCollectionChange;
+    private (NotifyCollectionChangedEventArgs Event, bool ThroughOverride)? _pendingCollectionChange;
+    private NotifyCollectionChangedEventArgs? _publishingCollectionChange;
     private List<PropertyChangedEventArgs>? _pendingPropertyChanges;
+    private bool _flushingNotifications;
+    private bool _publishingReset;
+    private bool _requiresReset;
+    private int _itemMutationDepth;
 
     #region 批量操作控制
 
@@ -38,35 +43,71 @@ public class ObservableCollectionEx<T> : ObservableCollection<T>
 
     private void CompleteBulkOperation(BulkOperationDisposable operation)
     {
-        if (!_bulkOperations.Remove(operation) || _bulkOperations.Count > 0) return;
+        if (_bulkOperations.Remove(operation)) FlushPendingNotifications();
+    }
 
-        var propertyChanges = _pendingPropertyChanges;
-        var collectionChange = _pendingCollectionChange;
-        _pendingPropertyChanges = null;
-        _pendingCollectionChange = null;
+    private bool IsDeferringNotifications => _bulkOperations.Count > 0 || _itemMutationDepth > 0 || _flushingNotifications;
 
-        if (propertyChanges is not null)
+    private void FlushPendingNotifications()
+    {
+        if (IsDeferringNotifications) return;
+        _flushingNotifications = true;
+        try
         {
-            foreach (var change in propertyChanges)
+            while (_bulkOperations.Count == 0)
             {
-                base.OnPropertyChanged(change);
+                if (_pendingPropertyChanges is { } propertyChanges)
+                {
+                    _pendingPropertyChanges = null;
+                    foreach (var change in propertyChanges)
+                        base.OnPropertyChanged(change);
+                    // A property callback may have changed the collection again. Keep the pending
+                    // collection event queued so the old and new changes become a single Reset.
+                    continue;
+                }
+
+                if (_pendingCollectionChange is not { } collectionChange) break;
+                _pendingCollectionChange = null;
+                _publishingReset = collectionChange.Event.Action == NotifyCollectionChangedAction.Reset;
+                if (collectionChange.ThroughOverride)
+                {
+                    _publishingCollectionChange = collectionChange.Event;
+                    OnCollectionChanged(collectionChange.Event);
+                    _publishingCollectionChange = null;
+                }
+                else
+                {
+                    base.OnCollectionChanged(collectionChange.Event);
+                }
+                _publishingReset = false;
             }
         }
-
-        if (collectionChange is not null)
+        catch
         {
-            OnCollectionChanged(collectionChange);
+            ResynchronizeNotifications(_bulkOperations.Count > 0);
+            throw;
+        }
+        finally
+        {
+            _publishingCollectionChange = null;
+            _publishingReset = false;
+            _flushingNotifications = false;
         }
     }
 
     protected override void OnPropertyChanged(PropertyChangedEventArgs e)
     {
-        if (_bulkOperations.Count == 0)
+        if (!IsDeferringNotifications)
         {
             base.OnPropertyChanged(e);
             return;
         }
 
+        QueuePropertyChange(e);
+    }
+
+    private void QueuePropertyChange(PropertyChangedEventArgs e)
+    {
         var changes = _pendingPropertyChanges ??= [];
         foreach (var change in changes)
         {
@@ -77,13 +118,100 @@ public class ObservableCollectionEx<T> : ObservableCollection<T>
 
     protected override void OnCollectionChanged(NotifyCollectionChangedEventArgs e)
     {
-        if (_bulkOperations.Count > 0)
+        if (ReferenceEquals(e, _publishingCollectionChange))
         {
-            _pendingCollectionChange = _pendingCollectionChange is null ? e : ResetNotification;
+            // Let the virtual hook publish the flush event while still queuing reentrant changes.
+            _publishingCollectionChange = null;
+            base.OnCollectionChanged(e);
+            return;
+        }
+
+        if (IsDeferringNotifications)
+        {
+            // A Reset subscriber can rebuild from the collection after making its own changes.
+            _pendingCollectionChange = !_publishingReset && !_requiresReset && _pendingCollectionChange is null
+                ? (e, _bulkOperations.Count > 0 || _flushingNotifications)
+                : (ResetNotification, true);
+            _requiresReset = false;
         }
         else
         {
-            base.OnCollectionChanged(e);
+            var change = _requiresReset ? ResetNotification : e;
+            _requiresReset = false;
+            _pendingCollectionChange = (change, false);
+            FlushPendingNotifications();
+        }
+    }
+
+    // Queue both parts of a single mutation before invoking property subscribers.
+    protected override void InsertItem(int index, T item)
+    {
+        using var mutation = new ItemMutation(this);
+        try { base.InsertItem(index, item); }
+        catch { MutationFailed(); throw; }
+    }
+
+    protected override void RemoveItem(int index)
+    {
+        using var mutation = new ItemMutation(this);
+        try { base.RemoveItem(index); }
+        catch { MutationFailed(); throw; }
+    }
+
+    protected override void SetItem(int index, T item)
+    {
+        using var mutation = new ItemMutation(this);
+        try { base.SetItem(index, item); }
+        catch { MutationFailed(); throw; }
+    }
+
+    protected override void MoveItem(int oldIndex, int newIndex)
+    {
+        using var mutation = new ItemMutation(this);
+        try { base.MoveItem(oldIndex, newIndex); }
+        catch { MutationFailed(); throw; }
+    }
+
+    protected override void ClearItems()
+    {
+        using var mutation = new ItemMutation(this);
+        try { base.ClearItems(); }
+        catch { MutationFailed(); throw; }
+    }
+
+    private void MutationFailed() => ResynchronizeNotifications(_bulkOperations.Count > 0 || _flushingNotifications);
+
+    private void ResynchronizeNotifications(bool hasPendingDispatch)
+    {
+        if (hasPendingDispatch)
+        {
+            _pendingCollectionChange = (ResetNotification, true);
+            QueuePropertyChange(CountNotification);
+            QueuePropertyChange(IndexerNotification);
+        }
+        else
+        {
+            _pendingCollectionChange = null;
+            _pendingPropertyChanges = null;
+        }
+        _requiresReset = !hasPendingDispatch;
+    }
+
+    private readonly struct ItemMutation : IDisposable
+    {
+        private readonly ObservableCollectionEx<T> _collection;
+
+        public ItemMutation(ObservableCollectionEx<T> collection)
+        {
+            collection.CheckReentrancy();
+            _collection = collection;
+            collection._itemMutationDepth++;
+        }
+
+        public void Dispose()
+        {
+            _collection._itemMutationDepth--;
+            _collection.FlushPendingNotifications();
         }
     }
 

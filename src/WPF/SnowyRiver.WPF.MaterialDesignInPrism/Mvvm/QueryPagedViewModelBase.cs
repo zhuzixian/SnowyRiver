@@ -10,6 +10,7 @@ public abstract class QueryPagedViewModelBase<TRecord, TRecordFilter>: RegionDia
     private CancellationTokenSource? _activeRefresh;
     private (TRecordFilter Filter, int PageIndex)? _pageCorrection;
     private PageNavigation? _pageNavigation;
+    private bool _refreshSuspended;
 
     protected QueryPagedViewModelBase(IRegionManager regionManager)
         : base(regionManager)
@@ -20,18 +21,20 @@ public abstract class QueryPagedViewModelBase<TRecord, TRecordFilter>: RegionDia
     public override void OnNavigatedTo(NavigationContext navigationContext)
     {
         base.OnNavigatedTo(navigationContext);
+        _refreshSuspended = false;
         _ = HandleRefreshCommandAsync();
     }
 
     public override void OnNavigatedFrom(NavigationContext navigationContext)
     {
+        _refreshSuspended = true;
         InvalidatePendingRefresh();
         base.OnNavigatedFrom(navigationContext);
     }
 
     protected virtual void FilterOnPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
-        if (!ReferenceEquals(sender, Filter) || Filter is not { } filter) return;
+        if (_refreshSuspended || !ReferenceEquals(sender, Filter) || Filter is not { } filter) return;
         if (args.PropertyName == nameof(filter.PageIndex))
         {
             if (_pageCorrection is { } correction
@@ -76,6 +79,8 @@ public abstract class QueryPagedViewModelBase<TRecord, TRecordFilter>: RegionDia
 
     private async Task HandleRefreshCommandAsync(PageNavigation? navigation = null)
     {
+        if (_refreshSuspended) return;
+
         var filter = Filter;
         var cancellationToken = navigation?.CancellationToken ?? CancellationToken.None;
         using var refresh = cancellationToken.CanBeCanceled

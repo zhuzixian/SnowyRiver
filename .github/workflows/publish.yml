@@ -13,6 +13,7 @@ env:
   DOTNET_VERSION: '11.0.x'
   BUILD_CONFIGURATION: Release
   REGRESSION_TRX_PREFIX: non-hardware-${{ github.run_id }}-${{ github.run_attempt }}
+  RECEIPT_RERUN_TEST: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'codex/windows-receipt-rejection-e2e' || github.head_ref == 'codex/windows-receipt-recovery-e2e') }}
 
 jobs:
   verify:
@@ -106,6 +107,47 @@ jobs:
         with:
           name: windows-verification
           path: ${{ runner.temp }}/windows-verification.json
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+      - name: Stage the original Windows receipt for the rerun fixture
+        id: stage-fixture-receipt
+        if: env.RECEIPT_RERUN_TEST == 'true' && github.run_attempt == 1 && steps.record-windows-verification.outcome == 'success'
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'first-windows-receipt'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-verification.json') -Destination $fixture
+          $hash = (Get-FileHash -LiteralPath (Join-Path $fixture 'windows-verification.json') -Algorithm SHA256).Hash
+          Write-Host "ORIGINAL_RECEIPT_SHA256 $hash"
+      - name: Preserve the first receipt across the actual whole rerun
+        if: env.RECEIPT_RERUN_TEST == 'true' && steps.stage-fixture-receipt.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/first-windows-receipt
+          key: windows-receipt-fixture-${{ github.run_id }}
+      - name: Restore the first receipt bytes after the controlled failure
+        id: restore-fixture-receipt
+        if: failure() && env.RECEIPT_RERUN_TEST == 'true' && github.run_attempt == 2 && steps.test-regression.outcome == 'failure'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/first-windows-receipt
+          key: windows-receipt-fixture-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - name: Confirm the restored receipt belongs to the original attempt
+        id: check-fixture-receipt
+        if: failure() && steps.restore-fixture-receipt.outcome == 'success'
+        run: |
+          $original = Join-Path $env:RUNNER_TEMP 'first-windows-receipt/windows-verification.json'
+          $receipt = Get-Content -Raw -LiteralPath $original | ConvertFrom-Json
+          if ($receipt.attempt -ne 1 -or $receipt.run_id -ne [long]$env:GITHUB_RUN_ID) { throw 'Expected the first receipt from the same run.' }
+          $hash = (Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash
+          Write-Host "RESTORED_RECEIPT_SHA256 $hash"
+      - name: Make the original receipt visible to the main reuse lookup
+        if: failure() && steps.check-fixture-receipt.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-verification
+          path: ${{ runner.temp }}/first-windows-receipt/windows-verification.json
           retention-days: 2
           overwrite: true
           if-no-files-found: error

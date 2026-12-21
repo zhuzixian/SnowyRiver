@@ -11,6 +11,7 @@ public static class CollectionExtensions
             if (nullableSelectedItem != null)
             {
                 var selectedIndex = source.IndexOf(nullableSelectedItem);
+                if (selectedIndex < 0) return;
                 source.Insert(selectedIndex, new T());
                 for (var i = selectedIndex; i < source.Count; i++)
                 {
@@ -27,6 +28,7 @@ public static class CollectionExtensions
             if (nullableSelectedItem != null)
             {
                 var selectedIndex = source.IndexOf(nullableSelectedItem);
+                if (selectedIndex < 0) return;
                 source.Insert(selectedIndex + 1, new T());
                 for (var i = selectedIndex; i < source.Count; i++)
                 {
@@ -54,6 +56,7 @@ public static class CollectionExtensions
             if (nullableSelectedItem is { } selectedStep)
             {
                 var selectedIndex = source.IndexOf(selectedStep);
+                if (selectedIndex < 0) return;
                 source.RemoveAt(selectedIndex);
                 for (var i = selectedIndex; i < source.Count; i++)
                 {

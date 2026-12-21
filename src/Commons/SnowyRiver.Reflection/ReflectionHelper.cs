@@ -54,7 +54,16 @@ public static class ReflectionHelper
             {
                 if (!loadedAssemblies.Contains(reference.FullName))
                 {
-                    var assembly = Assembly.Load(reference);
+                    Assembly assembly;
+                    try
+                    {
+                        assembly = Assembly.Load(reference);
+                    }
+                    catch (Exception error) when (IsAssemblyReadFailure(error))
+                    {
+                        Trace.TraceWarning("Could not load referenced assembly {0}: {1}", reference.FullName, error.Message);
+                        continue;
+                    }
                     if (skipSystemAssemblies && IsSystemAssembly(assembly))
                     {
                         continue;
@@ -69,38 +78,27 @@ public static class ReflectionHelper
             }
         }
         var assembliesInBaseDir = Directory.EnumerateFiles(AppContext.BaseDirectory,
-            "*.dll", SearchOption.AllDirectories);
+            "*.dll", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 });
         foreach (var asmPath in assembliesInBaseDir)
         {
-            if (!IsManagedAssembly(asmPath))
+            try
             {
-                continue;
+                if (!IsManagedAssembly(asmPath)) continue;
+
+                var asmName = AssemblyName.GetAssemblyName(asmPath);
+                if (returnAssemblies.Any(x => AssemblyName.ReferenceMatchesDefinition(x.GetName(), asmName)))
+                    continue;
+                if (skipSystemAssemblies && IsSystemAssembly(asmPath))
+                    continue;
+
+                var assembly = LoadAssembly(asmPath, asmName);
+                if (IsValid(assembly) && (!skipSystemAssemblies || !IsSystemAssembly(assembly)))
+                    returnAssemblies.Add(assembly);
             }
-            AssemblyName asmName = AssemblyName.GetAssemblyName(asmPath);
-            //如果程序集已经加载过了就不再加载
-            if (returnAssemblies.Any(x => AssemblyName.ReferenceMatchesDefinition(x.GetName(), asmName)))
+            catch (Exception error) when (IsAssemblyReadFailure(error))
             {
-                continue;
+                Trace.TraceWarning("Skipping assembly file {0}: {1}", asmPath, error.Message);
             }
-            if (skipSystemAssemblies && IsSystemAssembly(asmPath))
-            {
-                continue;
-            }
-            Assembly? asm = TryLoadAssembly(asmPath);
-            if (asm == null)
-            {
-                continue;
-            }
-            //Assembly asm = Assembly.Load(asmName);
-            if (!IsValid(asm))
-            {
-                continue;
-            }
-            if (skipSystemAssemblies && IsSystemAssembly(asm))
-            {
-                continue;
-            }
-            returnAssemblies.Add(asm);
         }
         return returnAssemblies.ToArray();
     }
@@ -160,39 +158,19 @@ public static class ReflectionHelper
         return peReader.HasMetadata && peReader.GetMetadataReader().IsAssembly;
     }
 
-    private static Assembly? TryLoadAssembly(string asmPath)
+    private static bool IsAssemblyReadFailure(Exception error) =>
+        error is IOException or BadImageFormatException or UnauthorizedAccessException;
+
+    private static Assembly LoadAssembly(string asmPath, AssemblyName asmName)
     {
-        var asmName = AssemblyName.GetAssemblyName(asmPath);
-        Assembly? asm = null;
         try
         {
-            asm = Assembly.Load(asmName);
+            return Assembly.Load(asmName);
         }
-        catch (BadImageFormatException ex)
+        catch (Exception error) when (IsAssemblyReadFailure(error))
         {
-            Debug.WriteLine(ex);
+            return Assembly.LoadFile(asmPath);
         }
-        catch (FileLoadException ex)
-        {
-            Debug.WriteLine(ex);
-        }
-
-        if (asm == null)
-        {
-            try
-            {
-                asm = Assembly.LoadFile(asmPath);
-            }
-            catch (BadImageFormatException ex)
-            {
-                Debug.WriteLine(ex);
-            }
-            catch (FileLoadException ex)
-            {
-                Debug.WriteLine(ex);
-            }
-        }
-        return asm;
     }
 
 

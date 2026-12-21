@@ -102,6 +102,9 @@
   <Folder Name="/Tests/Configuration/">
     <Project Path="Tests/Configuration/SnowyRiver.Configuration.Tests/SnowyRiver.Configuration.Tests.csproj" />
   </Folder>
+  <Folder Name="/Tests/DDD/">
+    <Project Path="Tests/DDD/SnowyRiver.Domain.Shared.Tests/SnowyRiver.Domain.Shared.Tests.csproj" />
+  </Folder>
   <Folder Name="/Tests/Documents/">
     <Project Path="Tests/Documents/SnowyRiver.Documents.Converter.Tests/SnowyRiver.Documents.Converter.Tests.csproj" />
     <Project Path="Tests/Documents/SnowyRiver.Documents.Xps.Tests/SnowyRiver.Documents.Xps.Tests.csproj" />
@@ -118,6 +121,9 @@
   </Folder>
   <Folder Name="/Tests/LocalStorage/">
     <Project Path="Tests/LocalStorage/SnowyRiver.LocalStorage.Tests/SnowyRiver.LocalStorage.Tests.csproj" />
+  </Folder>
+  <Folder Name="/Tests/Reflection/">
+    <Project Path="Tests/Reflection/SnowyRiver.Reflection.Tests/SnowyRiver.Reflection.Tests.csproj" />
   </Folder>
   <Folder Name="/WPF/">
     <Project Path="WPF/SnowyRiver.WPF.Converters/SnowyRiver.WPF.Converters.csproj" />

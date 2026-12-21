@@ -6,6 +6,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
+from time import perf_counter
 
 PROJECTS = {
     "Tests/Configuration": "SnowyRiver.Configuration.Tests",
@@ -63,17 +64,34 @@ def check_project(project_file, output, configuration, artifacts_path):
     expected = Counter(case["DisplayName"] for case in cases)
     serial = ("-parallelMode", "none")
     environment = dict(os.environ, SNOWYRIVER_TEST_ORDER="forward")
-    forward = run_tests(assembly, output / "forward.xml", serial, environment)
-    reverse = run_tests(assembly, output / "reverse.xml", serial, dict(environment, SNOWYRIVER_TEST_ORDER="reverse"))
-    if Counter(forward) != expected or Counter(reverse) != expected or reverse != forward[::-1]:
-        raise RuntimeError(f"{project_file.stem} did not run the same cases in opposite orders. See {output}.")
-
     empty = output / "empty-working-directory"
     empty.mkdir()
     directory_report = output / "working-directory.txt"
     empty_environment = dict(environment, SNOWYRIVER_TEST_WORKING_DIRECTORY=str(empty),
                              SNOWYRIVER_TEST_WORKING_DIRECTORY_REPORT=str(directory_report))
-    empty_results = run_tests(assembly, output / "empty-directory.xml", serial, empty_environment)
+    scenarios = {
+        "forward": environment,
+        "reverse": dict(environment, SNOWYRIVER_TEST_ORDER="reverse"),
+        "empty-directory": empty_environment,
+    }
+
+    def check_scenario(item):
+        name, scenario_environment = item
+        started = perf_counter()
+        results = run_tests(assembly, output / f"{name}.xml", serial, scenario_environment)
+        print(f"{project_file.stem} {name}: {perf_counter() - started:.1f}s", flush=True)
+        return results
+
+    # Modbus spends most of this step waiting on loopback I/O. Each scenario still runs
+    # its entire ordered suite serially, in a separate process with its own listeners.
+    suite_workers = 3 if project_file.stem == PROJECTS["Tests/IO/Modbus"] else 1
+    started = perf_counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=suite_workers) as executor:
+        forward, reverse, empty_results = executor.map(check_scenario, scenarios.items())
+    suite_seconds = perf_counter() - started
+
+    if Counter(forward) != expected or Counter(reverse) != expected or reverse != forward[::-1]:
+        raise RuntimeError(f"{project_file.stem} did not run the same cases in opposite orders. See {output}.")
     if (not directory_report.is_file() or Path(directory_report.read_text(encoding="utf-8")).resolve() != empty
             or empty_results != forward):
         raise RuntimeError(f"{project_file.stem} did not reproduce the forward run in {empty}. See {output}.")
@@ -87,12 +105,15 @@ def check_project(project_file, output, configuration, artifacts_path):
             raise RuntimeError(f"Expected exactly {case['DisplayName']} from an isolated run, got {result}.")
 
     # Wait for all children before starting another suite. Limit overlap on Windows runner CPUs.
+    started = perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         for _ in executor.map(check_case, cases):
             pass
 
     print(f"{project_file.stem}: {len(cases)} cases passed alone, in both suite orders and in an empty directory.",
           flush=True)
+    print(f"{project_file.stem}: ordered suites {suite_seconds:.1f}s wall, "
+          f"individual cases {perf_counter() - started:.1f}s wall.", flush=True)
     return len(cases)
 
 

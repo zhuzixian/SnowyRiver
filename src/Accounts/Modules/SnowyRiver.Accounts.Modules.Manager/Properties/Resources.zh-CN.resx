@@ -141,8 +141,11 @@
   <data name="Name" xml:space="preserve">
     <value>名称</value>
   </data>
+  <data name="CurrentUser" xml:space="preserve">
+    <value>当前用户</value>
+  </data>
   <data name="UserId" xml:space="preserve">
-    <value>用户号</value>
+    <value>用户 ID</value>
   </data>
   <data name="CreationTime" xml:space="preserve">
     <value>创建时间</value>
@@ -155,6 +158,51 @@
   </data>
   <data name="Save" xml:space="preserve">
     <value>保存</value>
+  </data>
+  <data name="EditorLoadFailed" xml:space="preserve">
+    <value>无法加载编辑选项，请重试。</value>
+  </data>
+  <data name="EditorOpenFailed" xml:space="preserve">
+    <value>无法打开编辑页，请返回列表后重新打开。</value>
+  </data>
+  <data name="EditorLoadingOptions" xml:space="preserve">
+    <value>正在加载编辑选项…</value>
+  </data>
+  <data name="EditorSaving" xml:space="preserve">
+    <value>正在保存更改…</value>
+  </data>
+  <data name="EditorRetryOptions" xml:space="preserve">
+    <value>重试加载选项</value>
+  </data>
+  <data name="EditorSaved" xml:space="preserve">
+    <value>已保存。</value>
+  </data>
+  <data name="EditorBackFailed" xml:space="preserve">
+    <value>无法返回列表，请重试返回。</value>
+  </data>
+  <data name="EditorReturning" xml:space="preserve">
+    <value>正在返回列表…</value>
+  </data>
+  <data name="EditorSaveFailed" xml:space="preserve">
+    <value>保存失败。请检查输入后重试。</value>
+  </data>
+  <data name="EditorSaveConflict" xml:space="preserve">
+    <value>记录已被修改或删除。请先保留本次输入，再返回列表刷新。</value>
+  </data>
+  <data name="ManagerEditFailed" xml:space="preserve">
+    <value>无法打开编辑页，请刷新列表后重试。</value>
+  </data>
+  <data name="ManagerRefreshFailed" xml:space="preserve">
+    <value>无法刷新列表，请重试。</value>
+  </data>
+  <data name="ManagerListLoading" xml:space="preserve">
+    <value>正在加载列表…</value>
+  </data>
+  <data name="ManagerListEmpty" xml:space="preserve">
+    <value>暂无记录。</value>
+  </data>
+  <data name="ManagerDeleteFailed" xml:space="preserve">
+    <value>无法删除所选记录，请重试。</value>
   </data>
   <data name="Back" xml:space="preserve">
     <value>返回</value>
@@ -177,11 +225,29 @@
   <data name="LoginNotFoundUser" xml:space="preserve">
     <value>请输入正确的用户名</value>
   </data>
+  <data name="LoginNavigationFailed" xml:space="preserve">
+    <value>登录已验证。无法打开下一页，请点击确定重试。</value>
+  </data>
+  <data name="LoginVerifying" xml:space="preserve">
+    <value>正在验证登录信息…</value>
+  </data>
+  <data name="LoginOpeningNextPage" xml:space="preserve">
+    <value>正在打开下一页…</value>
+  </data>
+  <data name="LoginSessionChanged" xml:space="preserve">
+    <value>登录状态已变化，请重新登录。</value>
+  </data>
   <data name="LoginPasswordVerificationFailed" xml:space="preserve">
     <value>请输入正确的密码</value>
   </data>
+  <data name="LoginNoPermissions" xml:space="preserve">
+    <value>此账号没有登录权限，请联系管理员。</value>
+  </data>
+  <data name="LoginUnavailable" xml:space="preserve">
+    <value>暂时无法完成登录，请重试。</value>
+  </data>
   <data name="RememberMe" xml:space="preserve">
-    <value>记住我</value>
+    <value>记住用户名</value>
   </data>
   <data name="Code" xml:space="preserve">
     <value>编码</value>

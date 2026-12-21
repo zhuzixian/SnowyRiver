@@ -4,6 +4,9 @@ using SnowyRiver.WPF.MaterialDesignInPrism.Common;
 using SnowyRiver.WPF.MaterialDesignInPrism.Core.Dialogs;
 using SnowyRiver.WPF.MaterialDesignInPrism.ViewModels;
 using SnowyRiver.WPF.MaterialDesignInPrism.Views;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Windows;
 
 namespace SnowyRiver.WPF.MaterialDesignInPrism.Service;
@@ -14,10 +17,14 @@ public class DialogHostService(IContainerExtension containerExtension)
     : DialogService(containerExtension), IDialogHostService
 {
     private readonly IContainerExtension _containerExtension = containerExtension;
-    private readonly Dictionary<object, Notify> _notifications = new Dictionary<object, Notify>();
+    private readonly ConcurrentDictionary<object, Notify> _notifications = new();
 
-    public async Task<IDialogResult?> ShowDialogAsync(
+    public Task<IDialogResult?> ShowDialogAsync(
         string name, object dialogIdentifier, IDialogParameters? parameters = null)
+        => ShowDialogAsync(name, dialogIdentifier, parameters, notification: null);
+
+    private async Task<IDialogResult?> ShowDialogAsync(
+        string name, object dialogIdentifier, IDialogParameters? parameters, Notify? notification)
     {
         parameters ??= new DialogParameters();
 
@@ -33,7 +40,9 @@ public class DialogHostService(IContainerExtension containerExtension)
 
         viewModel.IdentifierName = dialogIdentifier;
 
+        ExceptionDispatchInfo? initializationError = null;
         var result = await DialogHost.Show(dialogContent, viewModel.IdentifierName, DialogOpenedEventHandler);
+        initializationError?.Throw();
         if (result is IDialogResult dialogResult)
         {
             return dialogResult;
@@ -54,10 +63,64 @@ public class DialogHostService(IContainerExtension containerExtension)
 
         void DialogOpenedEventHandler(object sender, DialogOpenedEventArgs eventArgs)
         {
-            var sessionContent = eventArgs.Session.Content;
-            eventArgs.Session.UpdateContent(new ProgressDialog());
-            if (viewModel is { } aware) aware.OnDialogOpened(parameters);
-            eventArgs.Session.UpdateContent(sessionContent);
+            var session = eventArgs.Session;
+            if (session.IsEnded)
+            {
+                OnSessionClosed();
+                return;
+            }
+
+            var host = (DialogHost)sender;
+            // An earlier Show can clear the host's Show callbacks after this session opens.
+            host.AddHandler(DialogHost.DialogClosedEvent, new DialogClosedEventHandler(SessionClosedEventHandler),
+                handledEventsToo: true);
+
+            if (notification is not null)
+                _notifications[dialogIdentifier] = notification;
+
+            var sessionContent = session.Content;
+            try
+            {
+                session.UpdateContent(new ProgressDialog());
+                viewModel.OnDialogOpened(parameters);
+            }
+            catch (Exception ex)
+            {
+                if (!session.IsEnded) session.Close();
+                if (!session.IsEnded) throw; // A closing handler kept the session open.
+
+                // Let the host finish its close lifecycle before reporting the original error.
+                initializationError = ExceptionDispatchInfo.Capture(ex);
+            }
+            finally
+            {
+                if (!session.IsEnded) session.UpdateContent(sessionContent);
+            }
+
+            void SessionClosedEventHandler(object source, DialogClosedEventArgs args)
+            {
+                if (!ReferenceEquals(args.Session, session)) return;
+
+                host.DialogClosed -= SessionClosedEventHandler;
+                OnSessionClosed();
+            }
+        }
+
+        void OnSessionClosed()
+        {
+            if (notification is not null)
+                _notifications.TryRemove(new KeyValuePair<object, Notify>(dialogIdentifier, notification));
+
+            if (viewModel is not IDialogAware aware) return;
+
+            try
+            {
+                aware.OnDialogClosed();
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning("Dialog closed callback failed ({0}).", ex.GetType().Name);
+            }
         }
     }
 
@@ -75,20 +138,20 @@ public class DialogHostService(IContainerExtension containerExtension)
     }
 
 
-    public virtual async Task<string?> ShowAsync(string view, string title, 
-        string message, string[] buttons, 
+    public virtual async Task<string?> ShowAsync(string view, string title,
+        string message, string[] buttons,
         object dialogIdentifier)
     {
-        _notifications[dialogIdentifier] = new Notify(title, message, buttons);
-        var dialogResult =  await ShowDialogAsync(view,
+        ArgumentNullException.ThrowIfNull(dialogIdentifier);
+        var dialogResult = await ShowDialogAsync(view,
             dialogIdentifier,
             new DialogParameters
             {
                 { nameof(DialogViewModel.Title), title },
                 { nameof(DialogViewModel.Message), message },
                 { nameof(DialogViewModel.Buttons), buttons }
-            });
-        _notifications.Remove(dialogIdentifier);
+            },
+            new Notify(title, message, buttons));
         if (dialogResult != null && dialogResult.Parameters.TryGetValue<string>(nameof(DialogResult), out var result))
         {
             return result;

@@ -5,6 +5,8 @@ namespace SnowyRiver.IO.SerialPort;
 
 public class SerialPortOptions : JsonConfiguration
 {
+    internal const int DefaultMaxLineLength = 64 * 1024;
+
     public bool IsMock
     {
         get;
@@ -58,6 +60,17 @@ public class SerialPortOptions : JsonConfiguration
         get;
         set => SetProperty(ref field, value);
     } = "\r\n";
+
+    /// <summary>Maximum decoded line length, excluding the delimiter. Null disables the limit.</summary>
+    public int? MaxLineLength
+    {
+        get;
+        set
+        {
+            if (value is int length) ArgumentOutOfRangeException.ThrowIfNegativeOrZero(length);
+            SetProperty(ref field, value);
+        }
+    } = DefaultMaxLineLength;
 
     /// <summary>
     /// 串口通信编码方式名称（如 "utf-8"、"ascii"、"gb2312"）。

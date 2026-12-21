@@ -24,10 +24,11 @@ using SnowyRiver.WPF.Modules.Splash;
 using SnowyRiver.WPF.Modules.Splash.Views;
 using Splat.Builder;
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.Reactive.Linq;
-using System.Threading.Tasks;
 using System.Windows;
+using StartupResources = SnowyRiver.Accounts.Manager.Properties.Resources;
 
 namespace SnowyRiver.Accounts.Manager
 {
@@ -36,6 +37,8 @@ namespace SnowyRiver.Accounts.Manager
     /// </summary>
     public partial class App
     {
+        private bool _cacheInitialized;
+
         protected override Window CreateShell()
         {
             return Container.Resolve<MainWindow>();
@@ -43,44 +46,38 @@ namespace SnowyRiver.Accounts.Manager
 
         protected override void OnExit(ExitEventArgs e)
         {
-            CacheDatabase.Shutdown().Wait();
-            base.OnExit(e);
+            try
+            {
+                if (_cacheInitialized) CacheDatabase.Shutdown().Wait();
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError("Account cache shutdown failed ({0}).", ex.GetType().Name);
+            }
+            finally
+            {
+                base.OnExit(e);
+            }
         }
 
-        protected override async void OnInitialized()
+        protected override void OnInitialized()
         {
             try
             {
                 AppBuilder.CreateSplatBuilder()
                     .WithAkavacheCacheDatabase<SystemJsonSerializer>(builder =>
                         builder.WithSqliteDefaults(), AppDomain.CurrentDomain.FriendlyName);
+                _cacheInitialized = true;
                 WPFLocalizeExtension.Engine.LocalizeDictionary.Instance.Culture = CultureInfo.CurrentCulture;
-
-                try
-                {
-                    await MigrateAsync();
-                }
-                catch (Exception e)
-                {
-                    var errorMessage = $"The database error: {(e.InnerException != null ? e.InnerException.Message : e.Message)}";
-                    if (MessageBox.Show(errorMessage, "Error", MessageBoxButton.OK) == MessageBoxResult.OK)
-                    {
-                        Environment.Exit(0);
-                    }
-                }
-
                 base.OnInitialized();
             }
-            catch (Exception e)
+            catch (Exception ex)
             {
-                //
+                Trace.TraceError("Account application initialization failed ({0}).", ex.GetType().Name);
+                MessageBox.Show(StartupResources.ResourceManager.GetString("StartupFailed") ?? "Could not start Account Manager.",
+                    StartupResources.ProductName, MessageBoxButton.OK, MessageBoxImage.Error);
+                Shutdown(1);
             }
-        }
-
-        private static async Task MigrateAsync()
-        {
-            var dbContext = ContainerLocator.Container.Resolve<AccountsManagerDbContext>();
-            await DbMigrator.MigrateAsync(dbContext);
         }
 
         protected override void ConfigureServices(IServiceCollection services)

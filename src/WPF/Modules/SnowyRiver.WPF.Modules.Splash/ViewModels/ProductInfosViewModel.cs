@@ -10,7 +10,11 @@ public class ProductInfosViewModel: RegionViewModelBase
 {
     public ProductInfosViewModel(ProductInfo productInfo, IRegionManager regionManager):base(regionManager)
     {
-        ProductInfo = productInfo;
+        _productInfo = productInfo;
+        if (productInfo is not null)
+        {
+            RaisePropertyChanged(nameof(ProductInfo));
+        }
 
         try
         {
@@ -33,8 +37,8 @@ public class ProductInfosViewModel: RegionViewModelBase
         set => SetProperty(ref _productInfo, value);
     }
 
-    private BitmapImage _logo;
-    public BitmapImage Logo
+    private BitmapImage? _logo;
+    public BitmapImage? Logo
     {
         get => _logo;
         set => SetProperty(ref _logo, value);

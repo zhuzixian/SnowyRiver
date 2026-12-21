@@ -16,7 +16,8 @@ public class PowerPointToPdfTests
         using var pptx = BuildMinimalPptx();
         using var pdf = new MemoryStream();
         var converter = new DocumentConverter();
-        converter.Convert(pptx, DocFormat.PowerPoint, pdf, DocFormat.Pdf);
+        converter.Convert(pptx, DocFormat.PowerPoint, pdf, DocFormat.Pdf,
+            options: null, cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(pdf.Length > 0, "PDF 输出应非空");
         var bytes = pdf.ToArray();
         Assert.Equal((byte)'%', bytes[0]);

@@ -13,6 +13,9 @@
              lex:LocalizeDictionary.DesignCulture="zh-CN"
              lex:ResxLocalizationProvider.DefaultAssembly="SnowyRiver.Accounts.Modules.Manager"
              lex:ResxLocalizationProvider.DefaultDictionary="Resources">
+    <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="AuthenticatedVisibility"/>
+    </UserControl.Resources>
         <Grid>
         <Grid.RowDefinitions>
             <RowDefinition  Height="*"/>
@@ -62,9 +65,12 @@
                 <ContentControl prism:RegionManager.RegionName="{x:Static manager:RegionNames.PermissionsManagerViewRegion}"/>
             </TabItem>
         </TabControl>
-        <StatusBar Grid.Row="1">
+        <StatusBar Grid.Row="1" Visibility="{Binding Authentication.IsAuthenticated, Converter={StaticResource AuthenticatedVisibility}}">
             <StatusBarItem>
-                <TextBlock Text="{Binding Authentication.User.Name, StringFormat=当前用户：{0}}" />
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="{lex:Loc CurrentUser}"/>
+                    <TextBlock Text="{Binding Authentication.User.Name}" Margin="6,0,0,0"/>
+                </StackPanel>
             </StatusBarItem>
         </StatusBar>
     </Grid>

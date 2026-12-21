@@ -9,7 +9,7 @@ public class WorkStep<TKey, TSate>: ValidatableNotifyPropertyChangedObject<WorkS
     {
         get;
         set => SetProperty(ref field, value);
-    }
+    } = default!;
 
     [TrackHistory]
     public int SortId

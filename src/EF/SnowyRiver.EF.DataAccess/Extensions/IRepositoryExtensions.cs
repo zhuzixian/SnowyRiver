@@ -1,6 +1,7 @@
 ﻿using EntityFrameworkCore.Repository.Interfaces;
 using System.Linq.Expressions;
 using EntityFrameworkCore.QueryBuilder.Interfaces;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Query;
 
 namespace SnowyRiver.EF.DataAccess.Extensions;
@@ -18,6 +19,7 @@ public static class RepositoryExtensions
             return await repository.FirstOrDefaultAsync(query, cancellationToken);
         }
 
+        [Obsolete("Pass an explicit ordering key to LastOrDefaultAsync.")]
         public async Task<T?> LastOrDefaultAsync(
             Expression<Func<T, bool>> predicate,
             Func<IQueryable<T>, IIncludableQueryable<T, object>>? include = null,
@@ -25,6 +27,18 @@ public static class RepositoryExtensions
         {
             var query = repository.GetMultipleResultQuery(predicate, include);
             return await repository.LastOrDefaultAsync(query, cancellationToken);
+        }
+
+        /// <summary>Returns the last match in ascending key order. Use a unique key for deterministic results.</summary>
+        public Task<T?> LastOrDefaultAsync<TKey>(
+            Expression<Func<T, bool>> predicate,
+            Expression<Func<T, TKey>> orderBy,
+            Func<IQueryable<T>, IIncludableQueryable<T, object>>? include = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(orderBy);
+            var query = repository.GetMultipleResultQuery(predicate, include);
+            return repository.ToQueryable(query).OrderBy(orderBy).LastOrDefaultAsync(cancellationToken);
         }
 
         public async Task<T?> SingleOrDefaultAsync(
@@ -42,7 +56,8 @@ public static class RepositoryExtensions
             CancellationToken cancellationToken = default)
         {
             var query = repository.GetMultipleResultQuery(predicate, include);
-            return await repository.SearchAsync(query, cancellationToken);
+            // Await EF Core directly so the search task completes when the read is canceled.
+            return await repository.ToQueryable(query).ToListAsync(cancellationToken);
         }
 
         public IMultipleResultQuery<T> GetMultipleResultQuery(

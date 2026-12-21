@@ -1,17 +1,20 @@
-﻿using System.Collections;
+﻿using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Windows;
-using System.Windows.Controls;
 using SnowyRiver.Accounts.Services.Interfaces;
+using SnowyRiver.ComponentModel.NotifyPropertyChanged;
 
 namespace SnowyRiver.Accounts.Modules.Manager.Controls;
 /// <summary>
 /// LIstSelector.xaml 的交互逻辑
 /// </summary>
-public partial class ListInput:INotifyPropertyChanged
+public partial class ListInput : INotifyPropertyChanged
 {
     public ListInput()
     {
@@ -40,30 +43,58 @@ public partial class ListInput:INotifyPropertyChanged
         nameof(ItemsSource), typeof(IEnumerable), typeof(ListInput), 
         new PropertyMetadata(null, OnItemsSourceChanged));
 
-    public IEnumerable ItemsSource
+    public IEnumerable? ItemsSource
     {
-        get => (IEnumerable)GetValue(ItemsSourceProperty);
+        get => (IEnumerable?)GetValue(ItemsSourceProperty);
         set => SetValue(ItemsSourceProperty, value);
     }
 
     public static readonly DependencyProperty SearchTextProperty = DependencyProperty.Register(
-        nameof(SearchText), typeof(string), typeof(ListInput), new PropertyMetadata(default(string)));
+        nameof(SearchText), typeof(string), typeof(ListInput), new PropertyMetadata(null, OnSearchTextChanged));
 
-    static void OnItemsSourceChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    private static void OnItemsSourceChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args)
     {
-        if (d is ListInput listInput)
+        var input = (ListInput)sender;
+        if (args.OldValue is INotifyCollectionChanged previous)
         {
-            listInput.RefreshSearchResult();
+            CollectionChangedEventManager.RemoveHandler(previous, input.OnSourceCollectionChanged);
         }
+
+        input.UpdateNameSubscriptions(null);
+        if (args.NewValue is INotifyCollectionChanged current)
+        {
+            CollectionChangedEventManager.AddHandler(current, input.OnSourceCollectionChanged);
+        }
+
+        input.RefreshSearchResult(forceRefresh: false);
     }
 
-    public string SearchText
+    private static void OnSearchTextChanged(DependencyObject sender, DependencyPropertyChangedEventArgs args)
+        => ((ListInput)sender).RefreshSearchResult(forceRefresh: false);
+
+    private void OnSourceCollectionChanged(object? sender, NotifyCollectionChangedEventArgs args)
+        => RefreshSearchResult(forceRefresh: false, sourceChanged: true);
+
+    private void OnEntityNameChanged(object? sender, PropertyChangedEventArgs args)
     {
-        get => (string)GetValue(SearchTextProperty);
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.InvokeAsync(() => OnEntityNameChanged(sender, args));
+            return;
+        }
+
+        if (sender is EntityModel entity && _observedNames?.Contains(entity) == true)
+            RefreshSearchResult(forceRefresh: false);
+    }
+
+    public string? SearchText
+    {
+        get => (string?)GetValue(SearchTextProperty);
         set => SetValue(SearchTextProperty, value);
     }
 
-    private ObservableCollection<object> _searchResult = [];
+    private ObservableCollection<object> _searchResult = new ObservableCollectionEx<object>();
+    private HashSet<EntityModel>? _observedNames;
 
     public ObservableCollection<object> SearchResult
     {
@@ -86,20 +117,79 @@ public partial class ListInput:INotifyPropertyChanged
         return true;
     }
 
-    private void SearchTextBox_OnTextChanged(object sender, TextChangedEventArgs e)
+    public void RefreshSearchResult()
+        => RefreshSearchResult(forceRefresh: true, sourceChanged: true);
+
+    private void RefreshSearchResult(bool forceRefresh, bool sourceChanged = false)
     {
-        RefreshSearchResult();
+        var source = ItemsSource ?? Array.Empty<object>();
+        var result = SearchResult;
+        if (ReferenceEquals(source, result))
+        {
+            UpdateNameSubscriptions(null);
+            return;
+        }
+
+        var searchText = SearchText;
+        IEnumerable<object> matches;
+        if (string.IsNullOrEmpty(searchText))
+        {
+            UpdateNameSubscriptions(null);
+            matches = source.Cast<object>();
+        }
+        else
+        {
+            matches = GetItemsAndTrackNames(source, sourceChanged)
+                .Where(entity => entity.Name?.Contains(searchText, StringComparison.CurrentCultureIgnoreCase) == true);
+        }
+
+        var snapshot = matches.ToArray();
+        if (!forceRefresh && result.SequenceEqual(snapshot, ReferenceEqualityComparer.Instance)) return;
+
+        if (result is ObservableCollectionEx<object> bulkResult)
+        {
+            bulkResult.Reset(snapshot);
+            return;
+        }
+
+        result.Clear();
+        foreach (var item in snapshot)
+        {
+            result.Add(item);
+        }
     }
 
-    public void RefreshSearchResult()
+    private IEnumerable<EntityModel> GetItemsAndTrackNames(IEnumerable source, bool sourceChanged)
     {
-        SearchResult.Clear();
-        foreach (var item in ItemsSource)
+        var entities = source.OfType<EntityModel>();
+        if (!sourceChanged && _observedNames is not null && source is INotifyCollectionChanged)
+            return entities;
+
+        var snapshot = entities.ToArray();
+        UpdateNameSubscriptions(new HashSet<EntityModel>(snapshot, ReferenceEqualityComparer.Instance));
+        return snapshot;
+    }
+
+    private void UpdateNameSubscriptions(HashSet<EntityModel>? entities)
+    {
+        if (_observedNames is { } previous)
         {
-            if (string.IsNullOrEmpty(SearchText) || item is EntityModel entity && entity.Name.ToLower().Contains(SearchText.ToLower()))
+            foreach (var entity in previous)
             {
-                SearchResult.Add(item);
+                if (entities?.Contains(entity) != true)
+                    PropertyChangedEventManager.RemoveHandler(entity, OnEntityNameChanged, nameof(EntityModel.Name));
             }
         }
+
+        if (entities is not null)
+        {
+            foreach (var entity in entities)
+            {
+                if (_observedNames?.Contains(entity) != true)
+                    PropertyChangedEventManager.AddHandler(entity, OnEntityNameChanged, nameof(EntityModel.Name));
+            }
+        }
+
+        _observedNames = entities;
     }
 }

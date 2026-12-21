@@ -4,8 +4,10 @@
              xmlns:prism="http://prismlibrary.com/"
              xmlns:lex="http://wpflocalizeextension.codeplex.com"
              xmlns:snowyRiverControls="clr-namespace:SnowyRiver.WPF.MaterialDesignInPrism.Controls;assembly=SnowyRiver.WPF.MaterialDesignInPrism" 
-             xmlns:controls="clr-namespace:SnowyRiver.Accounts.Modules.Manager.Controls"
              prism:ViewModelLocator.AutoWireViewModel="True">
+    <UserControl.Resources>
+        <ResourceDictionary Source="../Styles/PermissionCodeEditor.xaml"/>
+    </UserControl.Resources>
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -20,13 +22,12 @@
                                                          Command="{Binding SaveCommand}"/>
             </ToolBar>
         </ToolBarTray>
-        <StackPanel Grid.Row="1" Orientation="Vertical" VerticalAlignment="Center">
+        <StackPanel Grid.Row="1" Orientation="Vertical" VerticalAlignment="Center" IsEnabled="{Binding CanEdit}">
             <snowyRiverControls:TextFieldEditor Header="{lex:Loc Name}"
                                                 Value="{Binding Model.Name, Mode=TwoWay,
                 UpdateSourceTrigger=PropertyChanged}"/>
-            <snowyRiverControls:ComboBoxFieldEditor Header="编码"
-                                                    ItemsSource="{Binding PermissionCodes}"
-                                                    SelectedValue="{Binding Model.Code, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+            <ContentControl Style="{StaticResource SnowyRiver.Accounts.PermissionCodeEditor}"/>
         </StackPanel>
+        <ContentControl Grid.Row="2" Style="{DynamicResource SnowyRiver.Accounts.EditorFeedback}"/>
     </Grid>
 </UserControl>

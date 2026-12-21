@@ -1,19 +1,21 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 
 namespace SnowyRiver.ComponentModel.NotifyPropertyChanged;
 public class PagedObservableCollection<T> : NotifyPropertyChangedObject
 {
-    public PagedObservableCollection(){}
-
-    public PagedObservableCollection(IList<T> source, int? pageIndex, int? pageSize, int totalCount)
+    public PagedObservableCollection()
     {
-        if (source?.Any() ?? false)
+        Items.CollectionChanged += OnItemsChanged;
+    }
+
+    public PagedObservableCollection(IList<T>? source, int? pageIndex, int? pageSize, int totalCount) : this()
+    {
+        PageIndex = pageIndex ?? 1;
+        PageSize = pageSize;
+        TotalCount = totalCount;
+        if (source is not null)
         {
-            PageIndex = pageIndex ?? 1;
-            PageSize = pageSize;
-            Count = source.Count;
-            TotalCount = totalCount;
-            TotalPages = PageSize > 0 ? (int)Math.Ceiling(TotalCount / (decimal)PageSize.Value) : 0;
             Items = new ObservableCollection<T>(source);
         }
     }
@@ -21,13 +23,19 @@ public class PagedObservableCollection<T> : NotifyPropertyChangedObject
     public int? PageIndex
     {
         get;
-        set => SetProperty(ref field, value);
+        set
+        {
+            if (SetProperty(ref field, value)) UpdateNavigation();
+        }
     }
 
     public int? PageSize
     {
         get;
-        set => SetProperty(ref field, value);
+        set
+        {
+            if (SetProperty(ref field, value)) UpdateTotalPages();
+        }
     }
 
     public int Count
@@ -39,13 +47,19 @@ public class PagedObservableCollection<T> : NotifyPropertyChangedObject
     public int TotalCount
     {
         get;
-        set => SetProperty(ref field, value);
+        set
+        {
+            if (SetProperty(ref field, value)) UpdateTotalPages();
+        }
     }
 
     public int TotalPages
     {
         get;
-        set => SetProperty(ref field, value);
+        set
+        {
+            if (SetProperty(ref field, value)) UpdateNavigation();
+        }
     }
 
 
@@ -64,6 +78,28 @@ public class PagedObservableCollection<T> : NotifyPropertyChangedObject
     public ObservableCollection<T> Items
     {
         get;
-        set => SetProperty(ref field, value);
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (ReferenceEquals(field, value)) return;
+
+            field.CollectionChanged -= OnItemsChanged;
+            field = value;
+            field.CollectionChanged += OnItemsChanged;
+            Count = value.Count;
+            RaisePropertyChanged();
+        }
     } = [];
+
+    private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs args)
+        => Count = Items.Count;
+
+    private void UpdateTotalPages()
+        => TotalPages = PageSize is int size && size > 0 && TotalCount > 0 ? 1 + (TotalCount - 1) / size : 0;
+
+    private void UpdateNavigation()
+    {
+        HasPreviousPage = TotalPages > 0 && PageIndex > 1;
+        HasNextPage = PageIndex > 0 && PageIndex < TotalPages;
+    }
 }

@@ -7,8 +7,8 @@ using SnowyRiver.Accounts.Domain.Helpers;
 using SnowyRiver.Accounts.Services.Interfaces;
 using SnowyRiver.EF.DataAccess.Abstractions;
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -31,92 +31,99 @@ public class UserEditorViewModelBase<
     where TPermissionEntity : SnowyRiver.Accounts.Domain.Entities.Permission<TUserEntity, TRoleEntity, TTeamEntity, TPermissionEntity>
     where TPermission : Permission<TUser, TRole, TTeam, TPermission>, new()
 {
-    public override async void OnNavigatedTo(NavigationContext navigationContext)
+    private HashSet<Guid>? _originalRoleIds;
+    private HashSet<Guid>? _originalTeamIds;
+
+    public override void OnNavigatedTo(NavigationContext navigationContext)
     {
-        try
+        if (navigationContext.Parameters.TryGetValue<bool>(nameof(TeamsEnable), out var teamsEnable))
         {
-            if (navigationContext.Parameters.TryGetValue<bool>(nameof(TeamsEnable), out var teamsEnable))
-            {
-                TeamsEnable = teamsEnable;
-            }
-
-            base.OnNavigatedTo(navigationContext);
-
-            using var unitOfWork = UnitOfWorkFactory.Create();
-            var roleRepository = unitOfWork.Repository<TRoleEntity>();
-            var roleQuery = roleRepository.MultipleResultQuery()
-                .Include(source => 
-                    source.Include(x => x.Users));
-            var roles = await roleRepository.SearchAsync(roleQuery);
-            if (roles != null)
-            {
-                Roles = await Mapper.From(roles)
-                    .AdaptToTypeAsync<ObservableCollection<TRole>>();
-                foreach (var role in Roles)
-                {
-                    role.IsSelected = Model.Roles.Any(x => x.Id ==  role.Id);
-                }
-            }
-
-            var teamRepository = unitOfWork.Repository<TTeamEntity>();
-            var teamQuery = teamRepository.MultipleResultQuery()
-                .Include(source => source.Include(x => x.Users));
-            var teams = await teamRepository.SearchAsync(teamQuery);
-            if (teams != null)
-            {
-                Teams = await Mapper.From(teams)
-                    .AdaptToTypeAsync<ObservableCollection<TTeam>>();
-                foreach (var team in Teams)
-                {
-                    team.IsSelected = Model.Teams.Any(x => x.Id == team.Id);
-                }
-            }
+            TeamsEnable = teamsEnable;
         }
-        catch (Exception e)
+
+        base.OnNavigatedTo(navigationContext);
+    }
+
+    protected override async Task LoadOptionsAsync(CancellationToken cancellationToken)
+    {
+        _originalRoleIds = null;
+        _originalTeamIds = null;
+        Roles = [];
+        Teams = [];
+        var model = Model;
+        var loadTeams = TeamsEnable;
+        using var unitOfWork = UnitOfWorkFactory.Create();
+        var roles = await ReadOptionsAsync<TRoleEntity, TRole>(unitOfWork, model.Roles, cancellationToken);
+        var teams = loadTeams
+            ? await ReadOptionsAsync<TTeamEntity, TTeam>(unitOfWork, model.Teams, cancellationToken)
+            : null;
+
+        cancellationToken.ThrowIfCancellationRequested();
+        _originalRoleIds = GetSelectedIds(roles);
+        Roles = roles;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (teams is not null)
         {
-            //
+            _originalTeamIds = GetSelectedIds(teams);
+            Teams = teams;
         }
     }
 
     protected override async Task AddAsync(IUnitOfWork unitOfWork, CancellationToken cancellationToken = default)
     {
+        var updateTeams = CanUpdateTeams;
         var entity = await Mapper.From(Model)
             .AdaptToTypeAsync<TUserEntity>();
-        await UpdateAsync(unitOfWork, entity, cancellationToken);
+        entity.Roles.Clear();
+        entity.Teams.Clear();
+        await UpdateAsync(unitOfWork, entity, updateTeams, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         await unitOfWork.Repository<TUserEntity>().AddAsync(entity, cancellationToken);
     }
 
     protected override async Task UpdateAsync(IUnitOfWork unitOfWork, CancellationToken cancellationToken = default)
     {
+        var updateTeams = CanUpdateTeams;
         var userRepository = unitOfWork.Repository<TUserEntity>();
-        var entity = await userRepository.SingleOrDefaultAsync(
-            userRepository.SingleResultQuery()
-                .Include(x => x.Include(e => e.Teams)
-                    .Include(e => e.Roles))
-                .AndFilter(x => x.Id == Model.Id), cancellationToken);
-        if (entity != null)
+        var query = userRepository.SingleResultQuery()
+            .Include(x => x.Include(e => e.Roles))
+            .AndFilter(x => x.Id == Model.Id);
+        if (updateTeams)
         {
-            entity.Name = Model.Name;
-
-            await UpdateAsync(unitOfWork,entity,  cancellationToken);
+            query = query.Include(x => x.Include(e => e.Teams));
         }
+        var entity = await userRepository.SingleOrDefaultAsync(query, cancellationToken)
+            ?? throw new DbUpdateConcurrencyException("The user no longer exists.");
+        entity.Name = GetNameForSave(entity.Name);
+        await UpdateAsync(unitOfWork, entity, updateTeams, cancellationToken);
     }
 
-    protected async Task UpdateAsync(IUnitOfWork unitOfWork, TUserEntity entity, CancellationToken cancellationToken = default)
+    protected Task UpdateAsync(IUnitOfWork unitOfWork, TUserEntity entity, CancellationToken cancellationToken = default)
+        => UpdateAsync(unitOfWork, entity, CanUpdateTeams, cancellationToken);
+
+    private async Task UpdateAsync(IUnitOfWork unitOfWork, TUserEntity entity, bool updateTeams,
+        CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(entity.PasswordSalt))
+        var isExistingUser = Model.Id != Guid.Empty;
+        var originalRoleIds = isExistingUser ? _originalRoleIds : null;
+        var originalTeamIds = isExistingUser ? _originalTeamIds : null;
+        var newPassword = Model.NewPassword;
+        if (!string.IsNullOrWhiteSpace(newPassword))
         {
-            entity.PasswordSalt = PasswordHelper.CreateSalt();
+            var salt = PasswordHelper.CreateSalt();
+            var hash = await Task.Run(() => PasswordHelper.CreatePassword(newPassword, salt), cancellationToken);
+            entity.Password = hash;
+            entity.PasswordSalt = salt;
         }
 
-        if (!string.IsNullOrWhiteSpace(Model.NewPassword))
+        await UpdateAsync(unitOfWork, entity.Roles, Roles, originalRoleIds, cancellationToken);
+        if (updateTeams)
         {
-            entity.Password = PasswordHelper.CreatePassword(Model.NewPassword, entity.PasswordSalt);
+            await UpdateAsync(unitOfWork, entity.Teams, Teams, originalTeamIds, cancellationToken);
         }
-
-        await UpdateAsync(unitOfWork, entity.Roles, Roles, cancellationToken);
-        await UpdateAsync(unitOfWork, entity.Teams, Teams, cancellationToken);
     }
+
+    private bool CanUpdateTeams => TeamsEnable && _originalTeamIds is not null;
 
     public bool TeamsEnable
     {

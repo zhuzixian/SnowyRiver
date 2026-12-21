@@ -1,4 +1,5 @@
 ﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using SnowyRiver.Domain.Shared.Entities;
 using SnowyRiver.Domain.Shared.Services;
@@ -7,7 +8,11 @@ namespace SnowyRiver.EF.Interceptors;
 
 public class AuditInterceptor(ICurrentUserServices currentUserServices): SaveChangesInterceptor
 {
+    private readonly AsyncLocal<AuditSnapshot?> _snapshot = new();
+
     protected ICurrentUserServices CurrentUserServices => currentUserServices;
+
+    protected AuditSnapshot CurrentAudit => _snapshot.Value ?? new AuditSnapshot(CurrentUserServices);
 
     public override InterceptionResult<int> SavingChanges(
         DbContextEventData eventData,
@@ -15,7 +20,7 @@ public class AuditInterceptor(ICurrentUserServices currentUserServices): SaveCha
     {
         if (eventData.Context is not null)
         {
-            UpdateAuditFields(eventData.Context);
+            AuditSave(eventData.Context);
         }
 
         return result;
@@ -28,62 +33,95 @@ public class AuditInterceptor(ICurrentUserServices currentUserServices): SaveCha
     {
         if (eventData.Context is not null)
         {
-            UpdateAuditFields(eventData.Context);
+            AuditSave(eventData.Context);
         }
 
         return new ValueTask<InterceptionResult<int>>(result);
     }
 
+    private void AuditSave(DbContext context)
+    {
+        var previous = _snapshot.Value;
+        _snapshot.Value = new AuditSnapshot(CurrentUserServices);
+        try
+        {
+            UpdateAuditFields(context);
+        }
+        finally
+        {
+            _snapshot.Value = previous;
+        }
+    }
+
     protected virtual void UpdateAuditFields(DbContext context)
     {
-        var hasCreationTimeEntries = context.ChangeTracker.Entries<IHasCreationTime>();
-        foreach (var entry in hasCreationTimeEntries)
+        var tracker = context.ChangeTracker;
+        var autoDetectChanges = tracker.AutoDetectChangesEnabled;
+        if (autoDetectChanges)
+        {
+            tracker.DetectChanges();
+        }
+
+        var entries = tracker.GetEntriesForState(added: true, modified: true, deleted: false, unchanged: false).ToArray();
+        var audit = CurrentAudit;
+
+        foreach (var entry in entries)
         {
             if (entry.State == EntityState.Added)
             {
-                entry.Entity.CreationTime = DateTime.Now;
-            }
-        }
+                if (entry.Entity is IHasCreationTime creation)
+                {
+                    creation.CreationTime = audit.Timestamp;
+                }
+                if (entry.Entity is IHasUserId user)
+                {
+                    user.UserId = audit.Actor.UserId;
+                }
+                if (entry.Entity is IHasTeamId team)
+                {
+                    team.TeamId = audit.Actor.TeamId;
+                }
+                if (entry.Entity is ICreationAudited creator)
+                {
+                    (creator.CreatorUserId, creator.CreatorTeamId) = audit.Actor;
+                }
 
-        var hasModificationTimeEntries = context.ChangeTracker.Entries<IHasModificationTime>();
-        foreach (var entry in hasModificationTimeEntries)
-        {
-            if (entry.State == EntityState.Modified)
+                continue;
+            }
+
+            if (entry.State != EntityState.Modified) continue;
+
+            if (entry.Entity is IHasModificationTime modification)
             {
-                entry.Entity.LastModificationTime = DateTime.Now;
+                modification.LastModificationTime = audit.Timestamp;
+                TrackAuditChange(entry, nameof(IHasModificationTime.LastModificationTime), autoDetectChanges);
             }
-        }
-
-        var teamEntries = context.ChangeTracker.Entries<IHasTeamId>();
-        foreach (var entry in teamEntries)
-        {
-            entry.Entity.TeamId = currentUserServices.TeamId;
-        }
-
-        var userEntries = context.ChangeTracker.Entries<IHasUserId>();
-        foreach (var entry in userEntries)
-        {
-            entry.Entity.UserId = currentUserServices.UserId;
-        }
-
-        var creationAuditedEntries = context.ChangeTracker.Entries<ICreationAudited>();
-        foreach (var entry in creationAuditedEntries)
-        {
-            if (entry.State == EntityState.Added)
+            if (entry.Entity is IModificationAudited modifier)
             {
-                entry.Entity.CreatorUserId = currentUserServices.UserId;
-                entry.Entity.CreatorTeamId = currentUserServices.TeamId;
+                (modifier.LastModifierUserId, modifier.LastModifierTeamId) = audit.Actor;
+                TrackAuditChange(entry, nameof(IModificationAudited.LastModifierUserId), autoDetectChanges);
+                TrackAuditChange(entry, nameof(IModificationAudited.LastModifierTeamId), autoDetectChanges);
             }
         }
+    }
 
-        var modificationAuditedEntries = context.ChangeTracker.Entries<IModificationAudited>();
-        foreach (var entry in modificationAuditedEntries)
+    private static void TrackAuditChange(EntityEntry entry, string propertyName, bool autoDetectChanges)
+    {
+        if (autoDetectChanges || entry.Metadata.FindProperty(propertyName) is not { } metadata) return;
+
+        var property = entry.Property(metadata);
+        if (!Equals(property.CurrentValue, property.OriginalValue))
         {
-            if (entry.State == EntityState.Modified)
-            {
-                entry.Entity.LastModifierUserId = currentUserServices.UserId;
-                entry.Entity.LastModifierTeamId = currentUserServices.TeamId;
-            }
+            property.IsModified = true;
         }
+    }
+
+    protected sealed class AuditSnapshot(ICurrentUserServices users)
+    {
+        private (Guid? UserId, Guid? TeamId)? _actor;
+
+        public DateTime Timestamp { get; } = DateTime.Now;
+
+        public (Guid? UserId, Guid? TeamId) Actor => _actor ??= users.GetCurrentActor();
     }
 }

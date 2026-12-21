@@ -120,4 +120,52 @@
   <data name="ProductName" xml:space="preserve">
     <value>账户管理</value>
   </data>
+  <data name="SignIn" xml:space="preserve">
+    <value>登录</value>
+  </data>
+  <data name="LoginOpenFailed" xml:space="preserve">
+    <value>无法打开登录窗口，请重试。</value>
+  </data>
+  <data name="OpeningStartupPage" xml:space="preserve">
+    <value>正在打开启动页面…</value>
+  </data>
+  <data name="StartupPageFailed" xml:space="preserve">
+    <value>无法打开启动页面，请重试。</value>
+  </data>
+  <data name="RetryStartup" xml:space="preserve">
+    <value>重试</value>
+  </data>
+  <data name="StartupFailed" xml:space="preserve">
+    <value>无法启动账户管理，请重新打开应用。</value>
+  </data>
+  <data name="InitialCredentialsTitle" xml:space="preserve">
+    <value>设置账号管理系统</value>
+  </data>
+  <data name="InitialCredentialsCreate" xml:space="preserve">
+    <value>请为初始管理员账号设置密码。</value>
+  </data>
+  <data name="InitialCredentialsReplace" xml:space="preserve">
+    <value>继续前请更换旧版初始密码，并输入当前密码确认。</value>
+  </data>
+  <data name="InitialCredentialsCurrent" xml:space="preserve">
+    <value>当前密码</value>
+  </data>
+  <data name="InitialCredentialsNew" xml:space="preserve">
+    <value>新密码</value>
+  </data>
+  <data name="InitialCredentialsConfirm" xml:space="preserve">
+    <value>确认新密码</value>
+  </data>
+  <data name="InitialCredentialsSave" xml:space="preserve">
+    <value>保存</value>
+  </data>
+  <data name="InitialCredentialsCancel" xml:space="preserve">
+    <value>取消</value>
+  </data>
+  <data name="InitialCredentialsInvalid" xml:space="preserve">
+    <value>请输入至少 12 个字符的新密码，两次输入需一致。如要求输入当前密码，请一并填写。</value>
+  </data>
+  <data name="InitialCredentialsRejected" xml:space="preserve">
+    <value>当前密码不正确或账号已发生变更，请重试。</value>
+  </data>
 </root>

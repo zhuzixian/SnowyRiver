@@ -4,18 +4,20 @@ namespace SnowyRiver.ComponentModel.NotifyPropertyChanged;
 
 public class ValueProvider<T> : NotifyPropertyChangedObject, IValueProvider<T>
 {
+    private T? _value;
+
     public ValueProvider()
     {
     }
 
     public ValueProvider(T? t)
     {
-        Value = t;
+        SetProperty(ref _value, t, nameof(Value));
     }
 
-    public T? Value
+    public virtual T? Value
     {
-        get; 
-        set => SetProperty(ref field, value);
+        get => _value;
+        set => SetProperty(ref _value, value);
     }
 }

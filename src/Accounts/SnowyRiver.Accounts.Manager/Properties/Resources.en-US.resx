@@ -120,4 +120,49 @@
   <data name="ProductName" xml:space="preserve">
     <value>Accounts Mananger</value>
   </data>
+  <data name="SignIn" xml:space="preserve">
+    <value>Sign in</value>
+  </data>
+  <data name="LoginOpenFailed" xml:space="preserve">
+    <value>Could not open the sign-in window. Please try again.</value>
+  </data>
+  <data name="OpeningStartupPage" xml:space="preserve">
+    <value>Opening the startup page…</value>
+  </data>
+  <data name="StartupPageFailed" xml:space="preserve">
+    <value>Could not open the startup page. Please try again.</value>
+  </data>
+  <data name="RetryStartup" xml:space="preserve">
+    <value>Retry</value>
+  </data>
+  <data name="InitialCredentialsTitle" xml:space="preserve">
+    <value>Set up Account Manager</value>
+  </data>
+  <data name="InitialCredentialsCreate" xml:space="preserve">
+    <value>Set a password for the initial admin account.</value>
+  </data>
+  <data name="InitialCredentialsReplace" xml:space="preserve">
+    <value>Replace the legacy initial password before continuing. Enter the current password to confirm.</value>
+  </data>
+  <data name="InitialCredentialsCurrent" xml:space="preserve">
+    <value>Current password</value>
+  </data>
+  <data name="InitialCredentialsNew" xml:space="preserve">
+    <value>New password</value>
+  </data>
+  <data name="InitialCredentialsConfirm" xml:space="preserve">
+    <value>Confirm new password</value>
+  </data>
+  <data name="InitialCredentialsSave" xml:space="preserve">
+    <value>Save</value>
+  </data>
+  <data name="InitialCredentialsCancel" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="InitialCredentialsInvalid" xml:space="preserve">
+    <value>Enter matching passwords with at least 12 characters and supply the current password when requested.</value>
+  </data>
+  <data name="InitialCredentialsRejected" xml:space="preserve">
+    <value>The current password was incorrect or the account changed. Please try again.</value>
+  </data>
 </root>

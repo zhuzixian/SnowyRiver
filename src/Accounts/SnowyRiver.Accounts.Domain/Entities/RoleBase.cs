@@ -23,6 +23,6 @@ public class Role<TUser, TRole, TTeam, TPermission>
     /// 权限范围
     /// </summary>
     public PermissionsScope Scope { get; set; }
-    public List<TPermission> Permissions { get; set; }
-    public List<TUser> Users { get; set; }
+    public List<TPermission> Permissions { get; set; } = [];
+    public List<TUser> Users { get; set; } = [];
 }

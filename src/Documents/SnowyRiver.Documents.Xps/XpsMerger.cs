@@ -15,45 +15,58 @@ public static class XpsMerger
             return null;
         }
 
-        var memoryStreams = sourceXpsBytes?
+        var memoryStreams = sourceXpsBytes
             .Where(x => x is { Length: > 0 })
-            .Select(bytes =>
-            {
-                var ms = new MemoryStream();
-                ms.Write(bytes!, 0, bytes!.Length);
-                ms.Position = 0;
-                return ms;
-            })
+            .Select(bytes => new MemoryStream(bytes!, 0, bytes!.Length, writable: false, publiclyVisible: true))
             .ToArray();
-        if (memoryStreams == null || memoryStreams.Length == 0)
+        if (memoryStreams.Length == 0)
         {
-            throw new ArgumentException("源文档字节数组列表不能为空。");
+            throw new ArgumentException("源文档字节数组列表不能为空。", nameof(sourceXpsBytes));
         }
-        using var mergedStream = Merge(memoryStreams);
-        foreach (var stream in memoryStreams)
+        try
         {
-            stream.Dispose();
+            using var mergedStream = Merge(memoryStreams);
+            return mergedStream.ToArray();
         }
-        return mergedStream.ToArray();
+        finally
+        {
+            foreach (var stream in memoryStreams)
+                stream.Dispose();
+        }
     }
 
     public static MemoryStream Merge(IEnumerable<MemoryStream> sourceXpsStreams)
     {
-        var mergedStream = new MemoryStream();
+        ArgumentNullException.ThrowIfNull(sourceXpsStreams);
 
+        var mergedStream = new MemoryStream();
+        try
+        {
+            WriteMergedDocument(sourceXpsStreams, mergedStream);
+            mergedStream.Position = 0;
+            return mergedStream;
+        }
+        catch
+        {
+            mergedStream.Dispose();
+            throw;
+        }
+    }
+
+    private static void WriteMergedDocument(IEnumerable<MemoryStream> sourceXpsStreams, MemoryStream mergedStream)
+    {
         var sourceUriAddedToStore = new List<Uri>();
         var sourcePackages = new List<Package>();
         var sourceDocument = new List<XpsDocument>();
+        var sourceViews = new List<MemoryStream>();
         var targetPackageUriPath = $"memory://target_{Guid.NewGuid()}.xps";
         var targetPackageUri = new Uri(targetPackageUriPath);
         using var targetPackage = Package.Open(mergedStream, FileMode.Create, FileAccess.ReadWrite);
         using var mergedXpsDoc = new XpsDocument(targetPackage, CompressionOption.Maximum, targetPackageUriPath);
         try
         {
-
             PackageStore.AddPackage(targetPackageUri, targetPackage);
 
-            var xpsWriter = XpsDocument.CreateXpsDocumentWriter(mergedXpsDoc);
             var documentSequence = new FixedDocumentSequence();
 
             foreach (var sourceStream in sourceXpsStreams)
@@ -61,12 +74,16 @@ public static class XpsMerger
                 if (sourceStream.Length == 0)
                     continue;
 
-                sourceStream.Position = 0;
+                // Each package has its own read cursor, including when the same input is merged concurrently.
+                var sourceView = sourceStream.TryGetBuffer(out var bytes)
+                    ? new MemoryStream(bytes.Array!, bytes.Offset, bytes.Count, writable: false)
+                    : new MemoryStream(sourceStream.ToArray(), writable: false);
+                sourceViews.Add(sourceView);
 
                 // 为每个源文档创建唯一的URI
                 var sourcePackageUriPath = $"memory://source_{Guid.NewGuid()}.xps";
                 var sourcePackageUri = new Uri(sourcePackageUriPath);
-                var sourcePackage = Package.Open(sourceStream, FileMode.Open, FileAccess.Read);
+                var sourcePackage = Package.Open(sourceView, FileMode.Open, FileAccess.Read);
                 sourcePackages.Add(sourcePackage);
                 var sourceXpsDoc = new XpsDocument(sourcePackage, CompressionOption.Normal, sourcePackageUriPath);
                 sourceDocument.Add(sourceXpsDoc);
@@ -89,14 +106,11 @@ public static class XpsMerger
                 }
             }
 
-            // 写入合并后的文档序列
-            if (documentSequence.References.Count > 0)
-            {
-                xpsWriter.Write(documentSequence);
-            }
+            if (documentSequence.References.Count == 0)
+                throw new ArgumentException("源文档流中没有可合并的 XPS 文档。", nameof(sourceXpsStreams));
 
-            mergedStream.Position = 0;
-            return mergedStream;
+            var xpsWriter = XpsDocument.CreateXpsDocumentWriter(mergedXpsDoc);
+            xpsWriter.Write(documentSequence);
         }
         finally
         {
@@ -114,6 +128,11 @@ public static class XpsMerger
             foreach (var package in sourcePackages)
             {
                 package.Close();
+            }
+
+            foreach (var view in sourceViews)
+            {
+                view.Dispose();
             }
         }
     }

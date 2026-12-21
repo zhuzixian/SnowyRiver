@@ -67,22 +67,20 @@ public class TrackedNotifyPropertyChangedObject : NotifyPropertyChangedObject
     /// <returns>True if the value was changed, false otherwise.</returns>
     protected override bool SetProperty<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
     {
-        if (base.SetProperty(ref field, value, propertyName))
-        {
-            if (!_isUndoRedoOperation && propertyName != null && ShouldTrackProperty(propertyName))
-            {
-                _undoStack.Push(new PropertyChangeRecord(propertyName, field));
-                _redoStack.Clear();
-                RaisePropertyChanged(() => UndoHistory);
-                RaisePropertyChanged(() => CanUndo);
-                RaisePropertyChanged(() => RedoHistory);
-                RaisePropertyChanged(() => CanRedo);
-            }
+        var previousValue = field;
+        if (!TryUpdateValue(ref field, value)) return false;
 
+        if (_isUndoRedoOperation || propertyName is null || !ShouldTrackProperty(propertyName))
+        {
+            RaisePropertyChanged(propertyName);
             return true;
         }
 
-        return false;
+        _undoStack.Push(new PropertyChangeRecord(propertyName, previousValue));
+        _redoStack.Clear();
+        RaisePropertyChanged(propertyName);
+        RaiseHistoryChanged();
+        return true;
     }
 
     public bool ShouldTrackProperty(string? propertyName)
@@ -98,51 +96,33 @@ public class TrackedNotifyPropertyChangedObject : NotifyPropertyChangedObject
         return shouldTrack;
     }
 
-    public void Undo()
+    public void Undo() => ReplayHistory(_undoStack, _redoStack);
+
+    public void Redo() => ReplayHistory(_redoStack, _undoStack);
+
+    private void ReplayHistory(Stack<PropertyChangeRecord> source, Stack<PropertyChangeRecord> destination)
     {
-        if (!CanUndo) return;
+        if (_isUndoRedoOperation || !source.TryPeek(out var record)) return;
 
         _isUndoRedoOperation = true;
         try
         {
-            var record = _undoStack.Pop();
             var property = GetType().GetProperty(record.PropertyName);
-            if (property != null && property.CanWrite)
+            if (property?.CanWrite != true)
             {
-                var currentValue = property.GetValue(this);
-                property.SetValue(this, record.Value);
-                _redoStack.Push(record with { Value = currentValue });
-                RaisePropertyChanged(() => UndoHistory);
-                RaisePropertyChanged(() => CanUndo);
-                RaisePropertyChanged(() => RedoHistory);
-                RaisePropertyChanged(() => CanRedo);
+                source.Pop();
+                return;
             }
-        }
-        finally
-        {
-            _isUndoRedoOperation = false;
-        }
-    }
 
-    public void Redo()
-    {
-        if (!CanRedo) return;
+            var currentValue = property.GetValue(this);
+            property.SetValue(this, record.Value);
 
-        _isUndoRedoOperation = true;
-        try
-        {
-            var record = _redoStack.Pop();
-            var property = GetType().GetProperty(record.PropertyName);
-            if (property != null && property.CanWrite)
-            {
-                var currentValue = property.GetValue(this);
-                property.SetValue(this, record.Value);
-                _undoStack.Push(new PropertyChangeRecord(record.PropertyName, currentValue));
-                RaisePropertyChanged(() => UndoHistory);
-                RaisePropertyChanged(() => CanUndo);
-                RaisePropertyChanged(() => RedoHistory);
-                RaisePropertyChanged(() => CanRedo);
-            }
+            // A property change callback may have cleared the history during the replay.
+            if (!source.TryPeek(out var currentRecord) || !ReferenceEquals(currentRecord, record)) return;
+
+            destination.Push(record with { Value = currentValue });
+            source.Pop();
+            RaiseHistoryChanged();
         }
         finally
         {
@@ -154,10 +134,15 @@ public class TrackedNotifyPropertyChangedObject : NotifyPropertyChangedObject
     {
         _undoStack.Clear();
         _redoStack.Clear();
-        RaisePropertyChanged(() => UndoHistory);
-        RaisePropertyChanged(() => CanUndo);
-        RaisePropertyChanged(() => RedoHistory);
-        RaisePropertyChanged(() => CanRedo);
+        RaiseHistoryChanged();
+    }
+
+    private void RaiseHistoryChanged()
+    {
+        RaisePropertyChanged(nameof(UndoHistory));
+        RaisePropertyChanged(nameof(CanUndo));
+        RaisePropertyChanged(nameof(RedoHistory));
+        RaisePropertyChanged(nameof(CanRedo));
     }
 
     public record PropertyChangeRecord(string PropertyName, object? Value);

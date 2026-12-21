@@ -62,7 +62,9 @@
     <Project Path="Demo/WPF/SnowyRiver.Demo.WPF/Services/SnowyRiver.Demo.WPF.Services.Interfaces/SnowyRiver.Demo.WPF.Services.Interfaces.csproj" />
     <Project Path="Demo/WPF/SnowyRiver.Demo.WPF/Services/SnowyRiver.Demo.WPF.Services/SnowyRiver.Demo.WPF.Services.csproj" />
   </Folder>
-  <Folder Name="/Demo/WPF/Tests/" />
+  <Folder Name="/Demo/WPF/Tests/">
+    <Project Path="Demo/WPF/SnowyRiver.Demo.WPF/Tests/SnowyRiver.Demo.WPF.Modules.ModuleName.Tests/SnowyRiver.Demo.WPF.Modules.ModuleName.Tests.csproj" />
+  </Folder>
   <Folder Name="/Documents/">
     <Project Path="Documents/SnowyRiver.Documents.ClosedXML.Extensions/SnowyRiver.Documents.ClosedXML.Extensions.csproj" Id="b7c703df-931e-4809-bf34-e34345d737ca" />
     <Project Path="Documents/SnowyRiver.Documents.Converter/SnowyRiver.Documents.Converter.csproj" />
@@ -88,9 +90,24 @@
     <Project Path="Security/SnowyRiver.Security.Cryptography/SnowyRiver.Security.Cryptography.csproj" />
   </Folder>
   <Folder Name="/Tests/" />
+  <Folder Name="/Tests/Accounts/">
+    <Project Path="Tests/Accounts/SnowyRiver.Accounts.Tests/SnowyRiver.Accounts.Tests.csproj" />
+  </Folder>
+  <Folder Name="/Tests/AsyncEx/">
+    <Project Path="Tests/AsyncEx/SnowyRiver.AsyncEx.Tests/SnowyRiver.AsyncEx.Tests.csproj" />
+  </Folder>
+  <Folder Name="/Tests/ComponentModel/">
+    <Project Path="Tests/ComponentModel/SnowyRiver.ComponentModel.Tests/SnowyRiver.ComponentModel.Tests.csproj" />
+  </Folder>
+  <Folder Name="/Tests/Configuration/">
+    <Project Path="Tests/Configuration/SnowyRiver.Configuration.Tests/SnowyRiver.Configuration.Tests.csproj" />
+  </Folder>
   <Folder Name="/Tests/Documents/">
     <Project Path="Tests/Documents/SnowyRiver.Documents.Converter.Tests/SnowyRiver.Documents.Converter.Tests.csproj" />
     <Project Path="Tests/Documents/SnowyRiver.Documents.Xps.Tests/SnowyRiver.Documents.Xps.Tests.csproj" />
+  </Folder>
+  <Folder Name="/Tests/EF/">
+    <Project Path="Tests/EF/SnowyRiver.EF.DataAccess.Tests/SnowyRiver.EF.DataAccess.Tests.csproj" />
   </Folder>
   <Folder Name="/Tests/IO/" />
   <Folder Name="/Tests/IO/Modbus/">
@@ -98,6 +115,9 @@
   </Folder>
   <Folder Name="/Tests/IO/SerialPort/">
     <Project Path="Tests/IO/SerialPort/SnowyRiver.IO.SerialPort.Tests/SnowyRiver.IO.SerialPort.Tests.csproj" />
+  </Folder>
+  <Folder Name="/Tests/LocalStorage/">
+    <Project Path="Tests/LocalStorage/SnowyRiver.LocalStorage.Tests/SnowyRiver.LocalStorage.Tests.csproj" />
   </Folder>
   <Folder Name="/WPF/">
     <Project Path="WPF/SnowyRiver.WPF.Converters/SnowyRiver.WPF.Converters.csproj" />

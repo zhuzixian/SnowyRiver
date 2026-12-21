@@ -23,5 +23,79 @@
         <Setter Property="FontSize" Value="24"/>
         <Setter Property="HeaderHeight" Value="64"/>
     </Style>
-  
+    <Style x:Key="SnowyRiver.Accounts.OperationMessage" TargetType="TextBlock">
+        <Setter Property="Margin" Value="16,8,16,12"/>
+        <Setter Property="Foreground" Value="{DynamicResource MaterialDesign.Brush.ValidationError}"/>
+        <Setter Property="TextWrapping" Value="Wrap"/>
+        <Setter Property="AutomationProperties.LiveSetting" Value="Polite"/>
+        <Style.Triggers>
+            <Trigger Property="Text" Value="">
+                <Setter Property="Visibility" Value="Collapsed"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="SnowyRiver.Accounts.ListStatus" TargetType="TextBlock"
+           BasedOn="{StaticResource SnowyRiver.Accounts.OperationMessage}">
+        <Setter Property="Text" Value="{Binding ListMessage}"/>
+        <Style.Triggers>
+            <MultiDataTrigger>
+                <MultiDataTrigger.Conditions>
+                    <Condition Binding="{Binding HasLoadedList}" Value="True"/>
+                    <Condition Binding="{Binding Models.Count}" Value="0"/>
+                    <Condition Binding="{Binding ListMessage}" Value=""/>
+                    <Condition Binding="{Binding IsRefreshing}" Value="False"/>
+                </MultiDataTrigger.Conditions>
+                <Setter Property="Text" Value="{Binding ListEmptyMessage}"/>
+                <Setter Property="Foreground" Value="{DynamicResource MaterialDesign.Brush.Foreground}"/>
+            </MultiDataTrigger>
+            <DataTrigger Binding="{Binding IsRefreshing}" Value="True">
+                <Setter Property="Text" Value="{Binding ListLoadingMessage}"/>
+                <Setter Property="Foreground" Value="{DynamicResource MaterialDesign.Brush.Foreground}"/>
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="SnowyRiver.Accounts.EditorFeedback" TargetType="ContentControl">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ContentControl">
+                    <StackPanel>
+                        <TextBlock>
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock" BasedOn="{StaticResource SnowyRiver.Accounts.OperationMessage}">
+                                    <Setter Property="Text" Value="{Binding SaveMessage}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsLoadingOptions}" Value="True">
+                                            <Setter Property="Text" Value="{Binding OptionsLoadingMessage}"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource MaterialDesign.Brush.Foreground}"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding IsSaving}" Value="True">
+                                            <Setter Property="Text" Value="{Binding SavingMessage}"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource MaterialDesign.Brush.Foreground}"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding IsReturning}" Value="True">
+                                            <Setter Property="Text" Value="{Binding ReturningMessage}"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource MaterialDesign.Brush.Foreground}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                        <Button Content="{Binding RetryOptionsLabel}" Command="{Binding RetryOptionsCommand}"
+                                HorizontalAlignment="Left" Margin="16,0,16,12">
+                            <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding CanRetryOptions}" Value="True">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Button.Style>
+                        </Button>
+                    </StackPanel>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
 </ResourceDictionary>

@@ -1,9 +1,9 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net11.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
-    <Version>10.0.7</Version>
+    <Version>11.0.0</Version>
     <Product>用户管理系统</Product>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
@@ -36,11 +36,6 @@
     <ProjectReference Include="..\Services\SnowyRiver.Accounts.Services\SnowyRiver.Accounts.Services.csproj" />
     <ProjectReference Include="..\SnowyRiver.Accouns.Mananger.EntityFramework\SnowyRiver.Accounts.Manager.EntityFramework.csproj" />
     <ProjectReference Include="..\SnowyRiver.Accounts.EntityFramework\SnowyRiver.Accounts.EntityFramework.csproj" />
-  </ItemGroup>
-  <ItemGroup>
-    <Reference Include="WPFLocalizeExtension">
-      <HintPath>C:\Users\zhuzi\.nuget\packages\wpflocalizeextension\3.10.0\lib\netcoreapp3.1\WPFLocalizeExtension.dll</HintPath>
-    </Reference>
   </ItemGroup>
   <ItemGroup>
     <Compile Update="Properties\Resources.Designer.cs">

@@ -5,13 +5,26 @@ using System.Text.Json.Serialization;
 namespace SnowyRiver.Configuration;
 public class JsonConfigurationOptions
 {
-    public JsonConfigurationOptions() { }
+    public JsonConfigurationOptions()
+    {
+        SerializerOptions = new()
+        {
+            AllowTrailingCommas = true,
+            Converters = { new JsonStringEnumConverter() },
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals | JsonNumberHandling.AllowReadingFromString,
+            PropertyNameCaseInsensitive = true,
+            ReadCommentHandling = JsonCommentHandling.Skip,
+            WriteIndented = true
+        };
+    }
 
     public JsonConfigurationOptions(JsonConfigurationOptions options)
     {
+        ArgumentNullException.ThrowIfNull(options);
         CreateNew = options.CreateNew;
         SaveNew = options.SaveNew;
-        SerializerOptions = options.SerializerOptions;
+        SerializerOptions = new JsonSerializerOptions(options.SerializerOptions);
     }
 
     /// <summary>
@@ -24,14 +37,5 @@ public class JsonConfigurationOptions
     /// </summary>
     public bool SaveNew { get; set; } = true;
 
-    public JsonSerializerOptions SerializerOptions { get; set; } = new()
-    {
-        AllowTrailingCommas = true,
-        Converters = { new JsonStringEnumConverter() },
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals | JsonNumberHandling.AllowReadingFromString,
-        PropertyNameCaseInsensitive = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        WriteIndented = true
-    };
+    public JsonSerializerOptions SerializerOptions { get; set; }
 }

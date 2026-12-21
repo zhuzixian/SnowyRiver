@@ -7,13 +7,29 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
 {
     private const string ReadTimeoutMessage = "The read operation timed out.";
     private const string WriteTimeoutMessage = "The write operation timed out.";
+    private const string ClosingMessage = "The serial port is closing.";
+    private SerialByteReader? _lineByteReader;
+    private SerialLineReader? _lineReader; // 读行计数、缓冲区和解码器由 _ioLock 保护。
 
-    private int _readTimeoutMs;
-    private int _writeTimeoutMs;
+    private int _initialAsyncReadTimeoutMs;
+    private int _initialAsyncWriteTimeoutMs;
+    private readonly object _readTimeoutGate = new();
+    private volatile bool _readTimeoutOverridden;
+    private volatile bool _writeTimeoutOverridden;
 
     // 串口属于半双工的访问语义,且共享同一底层句柄,读写共用同一把锁,任意时刻只允许一个 IO 操作
+    // 信号量随串口实例复用，支持关闭后重新打开。
     private readonly SemaphoreSlim _ioLock = new(1, 1);
-    private bool _disposed;
+    private readonly object _writeGate = new();
+    private CancellationTokenSource? _activeWrite;
+    private int _closingThreadId;
+    private int _pendingCloseCount;
+    private long _connectionVersion;
+    protected (string PortName, long RetryDeadline)? RecentClose { get; set; }
+
+    private bool IsClosingOnCurrentThread => Volatile.Read(ref _closingThreadId) == Environment.CurrentManagedThreadId;
+    internal bool IsCloseRequested => Volatile.Read(ref _pendingCloseCount) > 0;
+    private long ConnectionVersion => Volatile.Read(ref _connectionVersion);
 
     // 非 Options 构造函数的默认超时值（毫秒）
     private const int DefaultReadTimeoutMs = 1000;
@@ -22,8 +38,63 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     private const int GreedyReadDelayMs = 10;
     // 轮询等待间隔（毫秒）
     private const int PollingIntervalMs = 1;
-    // ReadLineAsync 每次读取的字节块大小
-    private const int ReadLineChunkSize = 64;
+    private const int BlockingIoPollIntervalMs = 25;
+    private const int CloseOutputIdleTimeoutMs = 250;
+    private const int ReopenRetryWindowMs = 250;
+    private const int ReopenRetryDelayMs = 10;
+
+    /// <summary>
+    /// 获取同步读取超时。赋值会应用于后续同步和异步读取。
+    /// </summary>
+    public new int ReadTimeout
+    {
+        get
+        {
+            lock (_readTimeoutGate)
+            {
+                return base.ReadTimeout;
+            }
+        }
+        set
+        {
+            lock (_readTimeoutGate)
+            {
+                base.ReadTimeout = value;
+                _readTimeoutOverridden = true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 获取同步写入超时。赋值会应用于后续同步和异步写入。
+    /// </summary>
+    public new int WriteTimeout
+    {
+        get => base.WriteTimeout;
+        set
+        {
+            base.WriteTimeout = value;
+            _writeTimeoutOverridden = true;
+        }
+    }
+
+    private int AsyncReadTimeoutMs => _readTimeoutOverridden ? ReadTimeout : _initialAsyncReadTimeoutMs;
+    private int AsyncWriteTimeoutMs => _writeTimeoutOverridden ? base.WriteTimeout : _initialAsyncWriteTimeoutMs;
+
+    /// <summary>
+    /// Maximum decoded line length, excluding the delimiter. Null disables the limit.
+    /// An oversized line throws InvalidDataException. The next line read with the same encoding and delimiter
+    /// skips its remainder through the delimiter.
+    /// </summary>
+    public int? MaxLineLength
+    {
+        get;
+        set
+        {
+            if (value is int length) ArgumentOutOfRangeException.ThrowIfNegativeOrZero(length);
+            field = value;
+        }
+    } = SerialPortOptions.DefaultMaxLineLength;
 
     /// <summary>
     /// 静态构造：确保非 Unicode 编码（如 GB2312）在首次使用 SerialPort 前已注册。
@@ -70,17 +141,23 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     }
 
     public SerialPort(SerialPortOptions options)
-        : base(options.PortName, options.BaudRate, options.Parity, options.DataBits, options.StopBits)
+        : this(options.PortName, options, applySynchronousTimeouts: false)
     {
-        // 自己用 CancellationToken 做超时,基类不要再下发 SET_TIMEOUTS
-        ReadTimeout = InfiniteTimeout;
-        WriteTimeout = InfiniteTimeout;
+    }
 
-        // 把用户在 options 里配置的超时存到自己的字段,给 ReadAsync/WriteAsync 用
-        _readTimeoutMs = options.ReadTimeout;
-        _writeTimeoutMs = options.WriteTimeout;
+    protected SerialPort(string portName, SerialPortOptions options, bool applySynchronousTimeouts)
+        : base(portName, options.BaudRate, options.Parity, options.DataBits, options.StopBits)
+    {
+        // 异步读写使用 CancellationToken 计时。调用方也可为同步读写启用超时。
+        var readTimeout = options.ReadTimeout;
+        var writeTimeout = options.WriteTimeout;
+        _initialAsyncReadTimeoutMs = readTimeout > 0 ? readTimeout : InfiniteTimeout;
+        _initialAsyncWriteTimeoutMs = writeTimeout > 0 ? writeTimeout : InfiniteTimeout;
+        base.ReadTimeout = applySynchronousTimeouts ? readTimeout : InfiniteTimeout;
+        base.WriteTimeout = applySynchronousTimeouts ? writeTimeout : InfiniteTimeout;
 
         NewLine = options.NewLine;
+        MaxLineLength = options.MaxLineLength;
         if (!string.IsNullOrEmpty(options.Encoding))
             Encoding = System.Text.Encoding.GetEncoding(options.Encoding);
         // 应用 SerialPortOptions 中的扩展配置
@@ -93,94 +170,83 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
 
     public async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken = default)
     {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var hasTimeout = _readTimeoutMs > 0;
-        if (hasTimeout)
-        {
-            cts.CancelAfter(_readTimeoutMs);
-        }
+        var connectionVersion = ConnectionVersion;
+        ValidateBufferRange(buffer, offset, count);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (count == 0) return 0;
+
+        using var timeoutSource = CreateTimeoutSource(AsyncReadTimeoutMs, cancellationToken);
+        var operationToken = timeoutSource?.Token ?? cancellationToken;
         try
         {
             // 获取 IO 锁,串口不允许读写并发
-            await _ioLock.WaitAsync(cts.Token).ConfigureAwait(false);
+            await WaitForIoAsync(operationToken).ConfigureAwait(false);
             try
             {
-                await WaitToReadAsync(1, cts.Token).ConfigureAwait(false);
-                if (BytesToRead < count)
+                operationToken.ThrowIfCancellationRequested();
+                var availableBytes = await WaitForAvailableBytesAsync(1, connectionVersion, operationToken).ConfigureAwait(false);
+                var waitForMoreBytes = availableBytes < count;
+                if (waitForMoreBytes)
                 {
                     // 贪心法，等待后续数据到达一并读取
                     try
                     {
-                        await Task.Delay(TimeSpan.FromMilliseconds(GreedyReadDelayMs), cts.Token).ConfigureAwait(false);
+                        await Task.Delay(GreedyReadDelayMs, operationToken).ConfigureAwait(false);
                     }
-                    catch (OperationCanceledException) when (hasTimeout && !cancellationToken.IsCancellationRequested)
+                    catch (OperationCanceledException) when (HasTimedOut(timeoutSource, cancellationToken))
                     {
                         // 等数据时正好超时:按当前缓冲读出
                     }
                 }
 
-                var readCount = Math.Min(BytesToRead, count);
+                cancellationToken.ThrowIfCancellationRequested();
+                ThrowIfCloseRequested();
+                var readCount = Math.Min(waitForMoreBytes ? BytesToRead : availableBytes, count);
                 if (readCount <= 0) throw new TimeoutException(ReadTimeoutMessage);
 
-                return await BaseStream.ReadAsync(buffer, offset, readCount, cts.Token).ConfigureAwait(false);
+                // BytesToRead 包含 SerialPort 的内部缓冲，按同一来源读取当前可用字节。
+                _lineReader?.Reset();
+                return base.Read(buffer, offset, readCount);
             }
             finally
             {
                 _ioLock.Release();
             }
         }
-        catch (OperationCanceledException) when (hasTimeout && !cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is (OperationCanceledException or IOException) &&
+            HasTimedOut(timeoutSource, cancellationToken))
         {
-            throw new TimeoutException(ReadTimeoutMessage);
-        }
-        catch (IOException) when (hasTimeout && cts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            throw new TimeoutException(ReadTimeoutMessage);
+            throw new TimeoutException(ReadTimeoutMessage, ex);
         }
     }
 
+    /// <summary>
+    /// 异步读取一行。超时或取消后，使用相同编码和分隔符的后续读行会接续已接收的数据。
+    /// </summary>
     public async Task<string> ReadLineAsync(CancellationToken cancellationToken = default)
     {
-        var newLine = NewLine;
-        var decoder = Encoding.GetDecoder();
-        var result = new StringBuilder();
-
-        var byteBuffer = ArrayPool<byte>.Shared.Rent(ReadLineChunkSize);
-        var charBuffer = ArrayPool<char>.Shared.Rent(Encoding.GetMaxCharCount(ReadLineChunkSize));
-
+        var connectionVersion = ConnectionVersion;
+        using var timeoutSource = CreateTimeoutSource(AsyncReadTimeoutMs, cancellationToken);
+        var operationToken = timeoutSource?.Token ?? cancellationToken;
         try
         {
-            while (true)
+            await WaitForIoAsync(operationToken).ConfigureAwait(false);
+            try
             {
-                var bytesRead = await ReadAsync(byteBuffer, 0, ReadLineChunkSize, cancellationToken).ConfigureAwait(false);
-                if (bytesRead == 0) continue;
-
-                var charsDecoded = decoder.GetChars(byteBuffer, 0, bytesRead, charBuffer, 0, flush: false);
-                if (charsDecoded <= 0) continue;
-
-                result.Append(charBuffer, 0, charsDecoded);
-
-                if (EndsWith(result, newLine))
-                {
-                    return result.ToString(0, result.Length - newLine.Length);
-                }
+                ThrowIfConnectionChanged(connectionVersion);
+                _lineByteReader?.ResetAvailableBytes();
+                var reader = _lineReader ??= new SerialLineReader(ReadLineByteAsync);
+                return await reader.ReadAsync(Encoding, NewLine, operationToken, maxLength: MaxLineLength).ConfigureAwait(false);
+            }
+            finally
+            {
+                _ioLock.Release();
             }
         }
-        finally
+        catch (Exception ex) when (ex is (OperationCanceledException or IOException) &&
+            HasTimedOut(timeoutSource, cancellationToken))
         {
-            ArrayPool<byte>.Shared.Return(byteBuffer);
-            ArrayPool<char>.Shared.Return(charBuffer);
-        }
-
-        static bool EndsWith(StringBuilder sb, string suffix)
-        {
-            if (sb.Length < suffix.Length) return false;
-            var start = sb.Length - suffix.Length;
-            for (var i = 0; i < suffix.Length; i++)
-            {
-                if (sb[start + i] != suffix[i]) return false;
-            }
-            return true;
+            throw new TimeoutException(ReadTimeoutMessage, ex);
         }
     }
 
@@ -190,74 +256,33 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     /// [线程安全] 读取指定数量的字节到缓冲区，与异步读写操作互斥。
     /// </summary>
     public new int Read(byte[] buffer, int offset, int count)
-    {
-        _ioLock.Wait();
-        try
-        {
-            return base.Read(buffer, offset, count);
-        }
-        finally
-        {
-            _ioLock.Release();
-        }
-    }
+        => ReadInterruptibly(() => base.Read(buffer, offset, count));
 
     /// <summary>
     /// [线程安全] 读取指定数量的字符到缓冲区，与异步读写操作互斥。
     /// </summary>
     public new int Read(char[] buffer, int offset, int count)
-    {
-        _ioLock.Wait();
-        try
-        {
-            return base.Read(buffer, offset, count);
-        }
-        finally
-        {
-            _ioLock.Release();
-        }
-    }
+        => ReadInterruptibly(() => base.Read(buffer, offset, count));
 
     /// <summary>
     /// [线程安全] 读取一个字节，与异步读写操作互斥。
     /// </summary>
-    public new int ReadByte()
-    {
-        _ioLock.Wait();
-        try
-        {
-            return base.ReadByte();
-        }
-        finally
-        {
-            _ioLock.Release();
-        }
-    }
+    public new int ReadByte() => ReadInterruptibly(base.ReadByte);
 
     /// <summary>
     /// [线程安全] 读取一个字符，与异步读写操作互斥。
     /// </summary>
-    public new int ReadChar()
-    {
-        _ioLock.Wait();
-        try
-        {
-            return base.ReadChar();
-        }
-        finally
-        {
-            _ioLock.Release();
-        }
-    }
+    public new int ReadChar() => ReadInterruptibly(base.ReadChar);
 
     /// <summary>
     /// [线程安全] 读取当前缓冲区中所有可用的数据，与异步读写操作互斥。
     /// </summary>
     public new string ReadExisting()
     {
-        _ioLock.Wait();
+        WaitForConnectionIo();
         try
         {
+            _lineReader?.Reset();
             return base.ReadExisting();
         }
         finally
@@ -267,30 +292,38 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     }
 
     /// <summary>
-    /// [线程安全] 读取一行（直到 NewLine），与异步读写操作互斥。
+    /// [线程安全] 读取一行（直到 NewLine）。关闭串口会中断正在等待输入的读取。
+    /// 超时后，使用相同编码和分隔符继续读行会接续已接收的数据。
     /// </summary>
-    public new string ReadLine()
-    {
-        _ioLock.Wait();
-        try
-        {
-            return base.ReadLine();
-        }
-        finally
-        {
-            _ioLock.Release();
-        }
-    }
+    public new string ReadLine() => ReadTo(NewLine);
 
     /// <summary>
-    /// [线程安全] 读取直到指定分隔符，与异步读写操作互斥。
+    /// [线程安全] 读取直到指定分隔符。关闭串口会中断正在等待输入的读取。
+    /// 超时后，使用相同编码和分隔符继续读取会接续已接收的数据。
     /// </summary>
     public new string ReadTo(string value)
     {
-        _ioLock.Wait();
+        WaitForConnectionIo();
         try
         {
-            return base.ReadTo(value);
+            ArgumentException.ThrowIfNullOrEmpty(value);
+
+            var timeout = ReadTimeout;
+            var deadline = timeout == InfiniteTimeout ? long.MaxValue : Environment.TickCount64 + timeout;
+            var byteReader = new SerialByteReader(
+                _ => ValueTask.FromResult(WaitForAvailableBytes(deadline)),
+                () =>
+                {
+                    ThrowIfCloseRequested();
+                    if (timeout > 0 && Environment.TickCount64 > deadline)
+                        throw new TimeoutException(ReadTimeoutMessage);
+
+                    return base.ReadByte();
+                });
+            // The synchronous byte source waits on this thread and completes each ValueTask inline.
+            var reader = _lineReader ??= new SerialLineReader(ReadLineByteAsync);
+            return reader.ReadAsync(Encoding, value, CancellationToken.None, byteReader.ReadByteAsync, MaxLineLength)
+                .GetAwaiter().GetResult();
         }
         finally
         {
@@ -303,10 +336,11 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     /// </summary>
     public new void Write(byte[] buffer, int offset, int count)
     {
-        _ioLock.Wait();
+        WaitForConnectionIo();
         try
         {
-            base.Write(buffer, offset, count);
+            ValidateBufferRange(buffer, offset, count);
+            WriteSynchronously(buffer, offset, count);
         }
         finally
         {
@@ -317,60 +351,32 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     /// <summary>
     /// [线程安全] 写入字符串，与异步读写操作互斥。
     /// </summary>
-    public new void Write(string text)
-    {
-        _ioLock.Wait();
-        try
-        {
-            base.Write(text);
-        }
-        finally
-        {
-            _ioLock.Release();
-        }
-    }
+    public new void Write(string? text) => WriteText(text.AsSpan(), appendNewLine: false);
 
     /// <summary>
     /// [线程安全] 写入字符数组，与异步读写操作互斥。
     /// </summary>
     public new void Write(char[] buffer, int offset, int count)
     {
-        _ioLock.Wait();
-        try
-        {
-            base.Write(buffer, offset, count);
-        }
-        finally
-        {
-            _ioLock.Release();
-        }
+        ValidateBufferRange(buffer, offset, count);
+        WriteText(buffer.AsSpan(offset, count), appendNewLine: false);
     }
 
     /// <summary>
     /// [线程安全] 写入一行（附加 NewLine），与异步读写操作互斥。
     /// </summary>
-    public new void WriteLine(string text)
-    {
-        _ioLock.Wait();
-        try
-        {
-            base.WriteLine(text);
-        }
-        finally
-        {
-            _ioLock.Release();
-        }
-    }
+    public new void WriteLine(string? text) => WriteText(text.AsSpan(), appendNewLine: true);
 
     /// <summary>
     /// [线程安全] 清空接收缓冲区，与异步读写操作互斥。
     /// </summary>
     public new void DiscardInBuffer()
     {
-        _ioLock.Wait();
+        WaitForConnectionIo();
         try
         {
             base.DiscardInBuffer();
+            _lineReader?.Reset();
         }
         finally
         {
@@ -383,7 +389,7 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     /// </summary>
     public new void DiscardOutBuffer()
     {
-        _ioLock.Wait();
+        WaitForConnectionIo();
         try
         {
             base.DiscardOutBuffer();
@@ -399,10 +405,28 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     /// </summary>
     public new void Open()
     {
-        _ioLock.Wait();
+        WaitForIo();
         try
         {
-            base.Open();
+            var retryDeadline = RecentClose is { } closedPort &&
+                string.Equals(PortName, closedPort.PortName, StringComparison.OrdinalIgnoreCase)
+                    ? closedPort.RetryDeadline : 0;
+            while (true)
+            {
+                ThrowIfCloseRequested();
+                try
+                {
+                    base.Open();
+                    Interlocked.Increment(ref _connectionVersion);
+                    RecentClose = null;
+                    return;
+                }
+                catch (UnauthorizedAccessException) when (Environment.TickCount64 < retryDeadline)
+                {
+                    // Windows may still be releasing the handle of the port that just closed.
+                    Thread.Sleep(ReopenRetryDelayMs);
+                }
+            }
         }
         finally
         {
@@ -411,14 +435,36 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     }
 
     /// <summary>
-    /// [线程安全] 关闭串口连接，与异步读写操作互斥。
+    /// [线程安全] 中断等待中的读取和写入，然后关闭串口连接。
     /// </summary>
     public new void Close()
     {
-        _ioLock.Wait();
+        base.Close();
+    }
+
+    private int ReadInterruptibly(Func<int> read)
+    {
+        WaitForConnectionIo();
         try
         {
-            base.Close();
+            _lineReader?.Reset();
+            var timeout = ReadTimeout;
+            var deadline = timeout == InfiniteTimeout ? long.MaxValue : Environment.TickCount64 + timeout;
+            while (true)
+            {
+                ThrowIfCloseRequested();
+                var slice = (int)Math.Clamp(deadline - Environment.TickCount64, 0, BlockingIoPollIntervalMs);
+                try
+                {
+                    return ReadWithTimeout(read, slice);
+                }
+                catch (TimeoutException)
+                {
+                    ThrowIfCloseRequested();
+                    if (Environment.TickCount64 >= deadline)
+                        throw;
+                }
+            }
         }
         finally
         {
@@ -426,48 +472,222 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
         }
     }
 
-    public async Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken = default)
+    private int ReadWithTimeout(Func<int> read, int timeout)
+    {
+        lock (_readTimeoutGate)
+        {
+            var configuredTimeout = base.ReadTimeout;
+            if (configuredTimeout == timeout)
+                return read();
+
+            // Keep the runtime's byte buffer and Decoder intact between timed read attempts.
+            base.ReadTimeout = timeout;
+            try
+            {
+                return read();
+            }
+            finally
+            {
+                base.ReadTimeout = configuredTimeout;
+            }
+        }
+    }
+
+    private void WriteText(ReadOnlySpan<char> text, bool appendNewLine)
+    {
+        WaitForConnectionIo();
+        try
+        {
+            if (!IsOpen) throw new InvalidOperationException("Serial port is not open.");
+            if (text.IsEmpty && !appendNewLine) return;
+
+            var encoding = Encoding;
+            var newLine = appendNewLine ? NewLine : string.Empty;
+            var buffer = ArrayPool<byte>.Shared.Rent(encoding.GetMaxByteCount(checked(text.Length + newLine.Length)));
+            try
+            {
+                var count = appendNewLine
+                    ? EncodeLine(encoding, text, newLine, buffer)
+                    : encoding.GetBytes(text, buffer);
+                WriteSynchronously(buffer, 0, count);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    private void WriteSynchronously(byte[] buffer, int offset, int count)
     {
         if (!IsOpen) throw new InvalidOperationException("Serial port is not open.");
+        if (count == 0) return;
 
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var hasTimeout = _writeTimeoutMs > 0;
-        if (hasTimeout) cts.CancelAfter(_writeTimeoutMs);
+        using var closeCancellation = BeginActiveWrite();
+        var closeToken = closeCancellation.Token;
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                base.Write(buffer, offset, count);
+            }
+            else
+            {
+                using var timeout = CreateTimeoutSource(base.WriteTimeout, closeToken);
+                try
+                {
+                    BaseStream.WriteAsync(buffer, offset, count, timeout?.Token ?? closeToken).GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException ex) when (HasTimedOut(timeout, closeToken))
+                {
+                    throw new TimeoutException(WriteTimeoutMessage, ex);
+                }
+            }
+
+            closeToken.ThrowIfCancellationRequested();
+        }
+        catch (Exception ex) when (closeToken.IsCancellationRequested &&
+            ex is (OperationCanceledException or IOException or TimeoutException))
+        {
+            throw new InvalidOperationException(ClosingMessage, ex);
+        }
+        finally
+        {
+            EndActiveWrite();
+        }
+    }
+
+    /// <summary>
+    /// 异步写入指定的字节。取消、超时或关闭串口会中断等待中的写入。
+    /// </summary>
+    public Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken = default)
+        => WriteAsync(buffer, offset, count, ConnectionVersion, cancellationToken);
+
+    private async Task WriteAsync(byte[] buffer, int offset, int count, long connectionVersion,
+        CancellationToken cancellationToken)
+    {
+        ValidateBufferRange(buffer, offset, count);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (count == 0) return;
+
+        using var timeoutSource = CreateTimeoutSource(AsyncWriteTimeoutMs, cancellationToken);
+        var operationToken = timeoutSource?.Token ?? cancellationToken;
 
         try
         {
             // 获取 IO 锁,串口不允许读写并发
-            await _ioLock.WaitAsync(cts.Token).ConfigureAwait(false);
+            await WaitForIoAsync(operationToken).ConfigureAwait(false);
             try
             {
-                await BaseStream.WriteAsync(buffer, offset, count, cts.Token).ConfigureAwait(false);
+                operationToken.ThrowIfCancellationRequested();
+                ThrowIfConnectionChanged(connectionVersion);
+                await WriteToPortAsync(buffer, offset, count, operationToken).ConfigureAwait(false);
             }
             finally
             {
                 _ioLock.Release();
             }
         }
-        catch (OperationCanceledException) when (hasTimeout && !cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is (OperationCanceledException or IOException) &&
+            HasTimedOut(timeoutSource, cancellationToken))
         {
-            throw new TimeoutException(WriteTimeoutMessage);
+            throw new TimeoutException(WriteTimeoutMessage, ex);
         }
-        catch (IOException) when (hasTimeout && cts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested &&
+            ex.CancellationToken != cancellationToken)
         {
-            throw new TimeoutException(WriteTimeoutMessage);
+            throw new OperationCanceledException(ex.Message, ex, cancellationToken);
+        }
+    }
+
+    internal virtual async Task WriteToPortAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        if (!IsOpen) throw new InvalidOperationException("Serial port is not open.");
+
+        using var closeCancellation = BeginActiveWrite();
+        var closeToken = closeCancellation.Token;
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                await WriteWithWindowsCancellationAsync(buffer, offset, count, cancellationToken, closeToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, closeToken);
+                await BaseStream.WriteAsync(buffer, offset, count, operation.Token).ConfigureAwait(false);
+            }
+
+            closeToken.ThrowIfCancellationRequested();
+        }
+        catch (Exception ex) when (closeToken.IsCancellationRequested &&
+            ex is (OperationCanceledException or IOException or TimeoutException))
+        {
+            throw new InvalidOperationException(ClosingMessage, ex);
+        }
+        finally
+        {
+            EndActiveWrite();
+        }
+    }
+
+    private async Task WriteWithWindowsCancellationAsync(byte[] buffer, int offset, int count,
+        CancellationToken cancellationToken, CancellationToken closeToken)
+    {
+        closeToken.ThrowIfCancellationRequested();
+        var pendingWrite = BaseStream.WriteAsync(buffer, offset, count, cancellationToken);
+        try
+        {
+            await pendingWrite.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                lock (_writeGate)
+                {
+                    // The close path aborts the driver write when it owns cancellation.
+                    if (!closeToken.IsCancellationRequested && !pendingWrite.IsCompleted)
+                        base.DiscardOutBuffer();
+                }
+            }
+            finally
+            {
+                // Keep the I/O lock and buffer until the driver has completed the aborted write.
+                try
+                {
+                    await pendingWrite.ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException)
+                {
+                    // Report the caller's cancellation or deadline after observing the driver's completion.
+                }
+            }
+
+            throw;
         }
     }
 
     public async Task WriteLineAsync(string text, CancellationToken cancellationToken = default)
     {
+        var connectionVersion = ConnectionVersion;
+        ArgumentNullException.ThrowIfNull(text);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var encoding = Encoding;
         var newLine = NewLine;
-        var maxByteCount = Encoding.GetMaxByteCount(text.Length + newLine.Length);
+        var maxByteCount = encoding.GetMaxByteCount(checked(text.Length + newLine.Length));
         var rented = ArrayPool<byte>.Shared.Rent(maxByteCount);
 
         try
         {
-            var written = Encoding.GetBytes(text, 0, text.Length, rented, 0);
-            written += Encoding.GetBytes(newLine, 0, newLine.Length, rented, written);
-            await WriteAsync(rented, 0, written, cancellationToken).ConfigureAwait(false);
+            var written = EncodeLine(encoding, text, newLine, rented);
+            await WriteAsync(rented, 0, written, connectionVersion, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -475,14 +695,217 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
         }
     }
 
-    protected async Task WaitToReadAsync(int count, CancellationToken cancellationToken = default)
+    internal static int EncodeLine(Encoding encoding, ReadOnlySpan<char> text, ReadOnlySpan<char> newLine,
+        Span<byte> destination)
     {
-        while (BytesToRead < count && IsOpen)
+        const int MaxStackCharacters = 256;
+        var length = checked(text.Length + newLine.Length);
+        var rented = length > MaxStackCharacters ? ArrayPool<char>.Shared.Rent(length) : null;
+        Span<char> line = rented is null ? stackalloc char[length] : rented.AsSpan(0, length);
+
+        try
         {
+            text.CopyTo(line);
+            newLine.CopyTo(line[text.Length..]);
+            return encoding.GetBytes(line, destination);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+    }
+
+    protected Task WaitToReadAsync(int count, CancellationToken cancellationToken = default) =>
+        WaitForAvailableBytesAsync(count, ConnectionVersion, cancellationToken).AsTask();
+
+    private int WaitForAvailableBytes(long deadline)
+    {
+        while (true)
+        {
+            ThrowIfCloseRequested();
+
+            var availableBytes = GetAvailableBytes();
+            if (availableBytes > 0)
+                return availableBytes;
+            if (Environment.TickCount64 >= deadline)
+                throw new TimeoutException(ReadTimeoutMessage);
+
+            Thread.Sleep(PollingIntervalMs);
+        }
+    }
+
+    private ValueTask<int> ReadLineByteAsync(CancellationToken cancellationToken)
+    {
+        var reader = _lineByteReader ??= new SerialByteReader(
+            token => WaitForAvailableBytesAsync(1, ConnectionVersion, token), ReadLineByte);
+        return reader.ReadByteAsync(cancellationToken);
+    }
+
+    private int ReadLineByte()
+    {
+        ThrowIfCloseRequested();
+        return base.ReadByte();
+    }
+
+    private async ValueTask<int> WaitForAvailableBytesAsync(int count, long connectionVersion,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            ThrowIfConnectionChanged(connectionVersion);
+
+            var availableBytes = GetAvailableBytes();
+            if (availableBytes >= count)
+            {
+                ThrowIfConnectionChanged(connectionVersion);
+                return availableBytes;
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             await Task.Delay(PollingIntervalMs, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    internal virtual int GetAvailableBytes()
+    {
         if (!IsOpen) throw new InvalidOperationException("Serial port is not open.");
+        return BytesToRead;
+    }
+
+    private static CancellationTokenSource? CreateTimeoutSource(int timeoutMilliseconds, CancellationToken cancellationToken)
+    {
+        if (timeoutMilliseconds == InfiniteTimeout)
+        {
+            return null;
+        }
+
+        var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutSource.CancelAfter(timeoutMilliseconds);
+        return timeoutSource;
+    }
+
+    private static bool HasTimedOut(CancellationTokenSource? timeoutSource, CancellationToken cancellationToken) =>
+        timeoutSource is { IsCancellationRequested: true } && !cancellationToken.IsCancellationRequested;
+
+    private static void ValidateBufferRange<T>(T[] buffer, int offset, int count)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        if (count > buffer.Length - offset)
+        {
+            throw new ArgumentException("The offset and count exceed the length of the buffer.");
+        }
+    }
+
+    private void WaitForIo()
+    {
+        ThrowIfClosingOnCurrentThread();
+        _ioLock.Wait();
+    }
+
+    private Task WaitForIoAsync(CancellationToken cancellationToken)
+    {
+        ThrowIfClosingOnCurrentThread();
+        return _ioLock.WaitAsync(cancellationToken);
+    }
+
+    private void WaitForConnectionIo()
+    {
+        var connectionVersion = ConnectionVersion;
+        WaitForIo();
+        if (!IsCurrentConnection(connectionVersion))
+        {
+            _ioLock.Release();
+            throw new InvalidOperationException(ClosingMessage);
+        }
+    }
+
+    private bool IsCurrentConnection(long connectionVersion)
+        => !IsCloseRequested && connectionVersion == ConnectionVersion;
+
+    private void ThrowIfConnectionChanged(long connectionVersion)
+    {
+        if (!IsCurrentConnection(connectionVersion))
+        {
+            throw new InvalidOperationException(ClosingMessage);
+        }
+    }
+
+    private void ThrowIfCloseRequested()
+    {
+        if (IsCloseRequested)
+        {
+            throw new InvalidOperationException(ClosingMessage);
+        }
+    }
+
+    private void ThrowIfClosingOnCurrentThread()
+    {
+        if (IsClosingOnCurrentThread)
+        {
+            throw new InvalidOperationException(ClosingMessage);
+        }
+    }
+
+    private CancellationTokenSource BeginActiveWrite()
+    {
+        lock (_writeGate)
+        {
+            ThrowIfCloseRequested();
+            return _activeWrite = new CancellationTokenSource();
+        }
+    }
+
+    private void EndActiveWrite()
+    {
+        lock (_writeGate)
+        {
+            _activeWrite = null;
+        }
+    }
+
+    private void WaitForIoToClose()
+    {
+        while (!_ioLock.Wait(BlockingIoPollIntervalMs))
+        {
+            lock (_writeGate)
+            {
+                if (_activeWrite is not { } write) continue;
+
+                write.Cancel();
+                if (OperatingSystem.IsWindows() && IsOpen)
+                {
+                    // PurgeComm aborts a pending native write without resending bytes.
+                    base.DiscardOutBuffer();
+                }
+            }
+        }
+    }
+
+    private void DrainOutputBeforeClose()
+    {
+        var queuedBytes = BytesToWrite;
+        var idleDeadline = Environment.TickCount64 + CloseOutputIdleTimeoutMs;
+        while (queuedBytes > 0)
+        {
+            if (Environment.TickCount64 >= idleDeadline)
+            {
+                // The runtime's close flush can wait indefinitely under flow control.
+                base.DiscardOutBuffer();
+                return;
+            }
+
+            Thread.Sleep(PollingIntervalMs);
+            var remaining = BytesToWrite;
+            if (remaining < queuedBytes)
+                idleDeadline = Environment.TickCount64 + CloseOutputIdleTimeoutMs;
+
+            queuedBytes = remaining;
+        }
     }
 
     /// <summary>
@@ -490,22 +913,63 @@ public class SerialPort : System.IO.Ports.SerialPort, ISerialPort
     /// </summary>
     private void InitializeDefaults()
     {
-        ReadTimeout = InfiniteTimeout;
-        WriteTimeout = InfiniteTimeout;
-        _readTimeoutMs = DefaultReadTimeoutMs;
-        _writeTimeoutMs = DefaultWriteTimeoutMs;
+        base.ReadTimeout = InfiniteTimeout;
+        base.WriteTimeout = InfiniteTimeout;
+        _initialAsyncReadTimeoutMs = DefaultReadTimeoutMs;
+        _initialAsyncWriteTimeoutMs = DefaultWriteTimeoutMs;
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (!_disposed)
+        if (!disposing)
         {
-            if (disposing)
-            {
-                _ioLock.Dispose();
-            }
-            _disposed = true;
+            base.Dispose(false);
+            return;
         }
-        base.Dispose(disposing);
+
+        // Close 和 Dispose 都进入这里，Disposed 回调可能在同一线程再次关闭。
+        if (IsClosingOnCurrentThread)
+        {
+            return;
+        }
+
+        // 通知仍持有读写锁、等待输入的读操作先退出。
+        Interlocked.Increment(ref _pendingCloseCount);
+        var lockTaken = false;
+        try
+        {
+            WaitForIoToClose();
+            lockTaken = true;
+            Interlocked.Increment(ref _connectionVersion);
+            Volatile.Write(ref _closingThreadId, Environment.CurrentManagedThreadId);
+            _lineReader?.Reset();
+            var closedPortName = OperatingSystem.IsWindows() && IsOpen ? PortName : null;
+            try
+            {
+                if (IsOpen)
+                {
+                    // Clear the runtime's cached bytes as well as the driver's receive buffer.
+                    base.DiscardInBuffer();
+                    DrainOutputBeforeClose();
+                }
+            }
+            finally
+            {
+                base.Dispose(true);
+            }
+            if (closedPortName is not null)
+            {
+                RecentClose = (closedPortName, Environment.TickCount64 + ReopenRetryWindowMs);
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendingCloseCount);
+            if (lockTaken)
+            {
+                Volatile.Write(ref _closingThreadId, 0);
+                _ioLock.Release();
+            }
+        }
     }
 }

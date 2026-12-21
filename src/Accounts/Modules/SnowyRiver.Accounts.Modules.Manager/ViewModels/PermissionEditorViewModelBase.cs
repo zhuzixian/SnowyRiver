@@ -1,8 +1,10 @@
 ﻿using EntityFrameworkCore.UnitOfWork.Interfaces;
 using MapsterMapper;
+using Microsoft.EntityFrameworkCore;
 using Prism.Navigation.Regions;
 using SnowyRiver.Accounts.Services.Interfaces;
 using SnowyRiver.EF.DataAccess.Abstractions;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,21 +28,42 @@ public class PermissionEditorViewModelBase<
     where TPermissionEntity : SnowyRiver.Accounts.Domain.Entities.Permission<TUserEntity, TRoleEntity, TTeamEntity, TPermissionEntity>
     where TPermission : Permission<TUser, TRole, TTeam, TPermission>, new()
 {
+    private string? _originalCode;
+
+    protected override void CaptureOriginalFields(TPermission model)
+    {
+        _originalCode = model.Code;
+        AvailablePermissionCodes = PermissionCodes switch
+        {
+            { Count: > 0 } codes when model.Code is { } code && !codes.Contains(code) => [.. codes, code],
+            { Count: > 0 } codes => codes,
+            _ => null,
+        };
+    }
+
     public virtual ObservableCollection<string>? PermissionCodes
     {
         get;
         protected set => SetProperty(ref field, value);
     }
 
+    public IReadOnlyList<string>? AvailablePermissionCodes
+    {
+        get;
+        private set => SetProperty(ref field, value);
+    }
+
     protected override async Task UpdateAsync(IUnitOfWork unitOfWork, CancellationToken cancellationToken = default)
     {
-        await unitOfWork.Repository<TPermissionEntity>()
-            .UpdateAsync(x => x.Id == Model.Id,
-                b =>
-                {
-                    b.SetProperty(x => x.Code, Model.Code);
-                    b.SetProperty(x => x.Name, Model.Name);
-                },
-                cancellationToken);
+        var repository = unitOfWork.Repository<TPermissionEntity>();
+        var permission = await repository.SingleOrDefaultAsync(
+            repository.SingleResultQuery().AndFilter(x => x.Id == Model.Id), cancellationToken)
+            ?? throw new DbUpdateConcurrencyException("The permission no longer exists.");
+        var name = GetNameForSave(permission.Name);
+        var code = HasOriginalFields
+            ? ResolveEditedValue(_originalCode, permission.Code, Model.Code, nameof(Model.Code))
+            : Model.Code;
+        permission.Name = name;
+        permission.Code = code;
     }
 }

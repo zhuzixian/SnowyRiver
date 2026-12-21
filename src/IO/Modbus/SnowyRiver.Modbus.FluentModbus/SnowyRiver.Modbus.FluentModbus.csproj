@@ -1,13 +1,14 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>10.0.22</Version>
+    <Version>11.0.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SnowyRiver.IO.Modbus.FluentModbus.Tests" />
     <PackageReference Include="FluentModbus" />
     <PackageReference Include="Polly" />
   </ItemGroup>

@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Akavache.Sqlite3" />
+    <PackageReference Include="Akavache.SystemTextJson" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="System.Reactive" />
+    <PackageReference Include="xunit.v3.mtp-off" />
+    <PackageReference Include="xunit.runner.visualstudio">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\Commons\LocalStorage\SnowyRiver.LocalStorage.Akavache\SnowyRiver.LocalStorage.Akavache.csproj" />
+    <ProjectReference Include="..\..\..\Commons\LocalStorage\SnowyRiver.LocalStorage\SnowyRiver.LocalStorage.csproj" />
+    <ProjectReference Include="..\..\..\Commons\Serializer\SnowyRiver.Serializer\SnowyRiver.Serializer.csproj" />
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>

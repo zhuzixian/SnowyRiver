@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms</value></resheader>
+  <data name="Migrating" xml:space="preserve"><value>正在初始化数据库…</value></data>
+  <data name="MigrationFailed" xml:space="preserve"><value>数据库初始化失败。请检查数据库连接和访问权限后重试。</value></data>
+  <data name="OpeningNextPage" xml:space="preserve"><value>正在继续启动…</value></data>
+  <data name="NavigationFailed" xml:space="preserve"><value>数据库已初始化。无法打开下一页，请重试。</value></data>
+  <data name="Retry" xml:space="preserve"><value>重试</value></data>
+  <data name="Initializing" xml:space="preserve"><value>正在初始化应用…</value></data>
+  <data name="InitializationFailed" xml:space="preserve"><value>应用初始化失败，请重试。</value></data>
+  <data name="OpeningMainView" xml:space="preserve"><value>正在进入主界面…</value></data>
+  <data name="MainViewFailed" xml:space="preserve"><value>无法打开主界面，请重试。</value></data>
+  <data name="Starting" xml:space="preserve"><value>正在启动应用…</value></data>
+  <data name="WelcomeNavigationFailed" xml:space="preserve"><value>无法继续启动，请重试。</value></data>
+</root>

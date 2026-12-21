@@ -19,7 +19,7 @@
                                                     Command="{Binding SaveCommand}"/>
             </ToolBar>
         </ToolBarTray>
-        <UniformGrid Grid.Row="1" Columns="2">
+        <UniformGrid Grid.Row="1" Columns="2" IsEnabled="{Binding CanEdit}">
             <StackPanel Orientation="Vertical" VerticalAlignment="Center" Margin="64">
                 <snowyControls:TextFieldEditor Header="{lex:Loc Name}" Value="{Binding Model.Name, UpdateSourceTrigger=PropertyChanged, Mode=TwoWay}"/>
                 <snowyControls:PasswordFieldEditor Header="{lex:Loc Password}" Value="{Binding Model.NewPassword, UpdateSourceTrigger=PropertyChanged, Mode=TwoWay}"/>
@@ -34,5 +34,6 @@
                                     ItemsSource="{Binding Teams}"/>
             </UniformGrid>
         </UniformGrid>
+        <ContentControl Grid.Row="2" Style="{DynamicResource SnowyRiver.Accounts.EditorFeedback}"/>
     </Grid>
 </UserControl>

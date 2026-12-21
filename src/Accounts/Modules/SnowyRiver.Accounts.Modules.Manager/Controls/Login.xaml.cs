@@ -23,6 +23,15 @@ namespace SnowyRiver.Accounts.Modules.Manager.Controls
             set => SetValue(MessageProperty, value);
         }
 
+        public static readonly DependencyProperty ProgressMessageProperty = DependencyProperty.Register(
+            nameof(ProgressMessage), typeof(string), typeof(Login), new PropertyMetadata(string.Empty));
+
+        public string ProgressMessage
+        {
+            get => (string)GetValue(ProgressMessageProperty);
+            set => SetValue(ProgressMessageProperty, value);
+        }
+
         public static readonly DependencyProperty UserNameProperty = DependencyProperty.Register(
             nameof(UserName), typeof(string), typeof(Login), new PropertyMetadata(default(string)));
 
@@ -57,6 +66,15 @@ namespace SnowyRiver.Accounts.Modules.Manager.Controls
         {
             get => (bool)GetValue(EnableRememberMeProperty);
             set => SetValue(EnableRememberMeProperty, value);
+        }
+
+        public static readonly DependencyProperty CanEditCredentialsProperty = DependencyProperty.Register(
+            nameof(CanEditCredentials), typeof(bool), typeof(Login), new PropertyMetadata(true));
+
+        public bool CanEditCredentials
+        {
+            get => (bool)GetValue(CanEditCredentialsProperty);
+            set => SetValue(CanEditCredentialsProperty, value);
         }
 
         public static readonly DependencyProperty ConfirmCommandProperty = DependencyProperty.Register(

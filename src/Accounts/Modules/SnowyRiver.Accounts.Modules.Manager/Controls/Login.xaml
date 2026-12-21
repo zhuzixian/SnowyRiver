@@ -19,11 +19,24 @@
                      Text="{lex:Loc Login}" HorizontalAlignment="Center"
                      Foreground="{DynamicResource MaterialDesign.Brush.Primary}"
                      Style="{StaticResource MaterialDesignHeadline6TextBlock}"/>
-            <TextBlock Text="{Binding Message, RelativeSource={RelativeSource AncestorType=controls:Login}}" Foreground="Red" VerticalAlignment="Bottom"
-                    Margin="0, 24, 0, 0"
-                    HorizontalAlignment="Center" />
+            <TextBlock VerticalAlignment="Bottom" TextWrapping="Wrap" TextAlignment="Center"
+                       Margin="0, 24, 0, 0" HorizontalAlignment="Center" AutomationProperties.LiveSetting="Polite">
+                <TextBlock.Style>
+                    <Style TargetType="TextBlock">
+                        <Setter Property="Text" Value="{Binding ProgressMessage, RelativeSource={RelativeSource AncestorType=controls:Login}}"/>
+                        <Setter Property="Foreground" Value="{DynamicResource MaterialDesign.Brush.Foreground}"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding ProgressMessage, RelativeSource={RelativeSource AncestorType=controls:Login}}" Value="">
+                                <Setter Property="Text" Value="{Binding Message, RelativeSource={RelativeSource AncestorType=controls:Login}}"/>
+                                <Setter Property="Foreground" Value="Red"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TextBlock.Style>
+            </TextBlock>
         </StackPanel>
         <StackPanel Grid.Row="1" Orientation="Vertical" VerticalAlignment="Center"
+               IsEnabled="{Binding CanEditCredentials, RelativeSource={RelativeSource AncestorType=controls:Login}}"
                Margin="12">
             <StackPanel Orientation="Vertical">
                 <StackPanel.Resources>
@@ -97,9 +110,11 @@
                         <Setter Property="Foreground" Value="{DynamicResource MaterialDesign.Brush.Primary.Dark.Foreground}"/>
                     </Style>
                 </StackPanel.Resources>
-                <Button Content="{lex:Loc Ok}" Command="{Binding  ConfirmCommand}"
+                <Button Content="{lex:Loc Ok}"
+                        Command="{Binding ConfirmCommand, RelativeSource={RelativeSource AncestorType=controls:Login}}"
                      IsDefault="True"/>
-                <Button Content="{lex:Loc Cancel}" Command="{Binding CancelCommand}"/>
+                <Button Content="{lex:Loc Cancel}"
+                        Command="{Binding CancelCommand, RelativeSource={RelativeSource AncestorType=controls:Login}}"/>
             </StackPanel>
         </Grid>
     </Grid>

@@ -1,6 +1,7 @@
 ﻿using System.Threading.Tasks;
 using EntityFrameworkCore.QueryBuilder.Interfaces;
 using EntityFrameworkCore.Repository.Interfaces;
+using Mapster;
 using MapsterMapper;
 using Microsoft.EntityFrameworkCore;
 using Prism.Navigation.Regions;
@@ -28,6 +29,13 @@ public class RolesManagerViewModelBase<
     where TPermissionEntity : SnowyRiver.Accounts.Domain.Entities.Permission<TUserEntity, TRoleEntity, TTeamEntity, TPermissionEntity>
     where TPermission : Permission<TUser, TRole, TTeam, TPermission>, new()
 {
+    protected override void ConfigureEditCopy(TypeAdapterConfig config)
+    {
+        base.ConfigureEditCopy(config);
+        config.ForType<TRole, TRole>().Ignore(model => model.Users);
+        config.ForType<TPermission, TPermission>().Ignore(model => model.Roles);
+    }
+
     protected override async Task<IMultipleResultQuery<TRoleEntity>> GetQueryAsync(IRepository<TRoleEntity> repository)
     {
         var query = await base.GetQueryAsync(repository);

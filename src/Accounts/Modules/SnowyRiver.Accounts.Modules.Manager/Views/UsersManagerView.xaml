@@ -14,6 +14,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <ToolBarTray>
             <ToolBar ClipToBounds="False" Style="{StaticResource MaterialDesignToolBar}">
@@ -24,7 +25,8 @@
             </ToolBar>
         </ToolBarTray>
         <Grid Grid.Row="1">
-            <DataGrid ItemsSource="{Binding Models}" SelectedItem="{Binding SelectedModel}" 
+            <DataGrid ItemsSource="{Binding Models}" SelectedItem="{Binding SelectedModel}"
+                      SelectionMode="Single" SelectionUnit="FullRow"
                       AutoGenerateColumns="False" IsReadOnly="True">
                 <DataGrid.Resources>
                     <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter"/>
@@ -39,8 +41,8 @@
                         Width="*" ElementStyle="{StaticResource SnowyRiver.Styles.TextBlock.Center}"/>
                     <DataGridTextColumn Header="{lex:Loc Name}" Binding="{Binding Name}" 
                         Width="2*" ElementStyle="{StaticResource SnowyRiver.Styles.TextBlock.Center}"/>
-                    <DataGridTextColumn Header="{lex:Loc UserId}" Binding="{Binding UserId}"
-                        Width="*" ElementStyle="{StaticResource SnowyRiver.Styles.TextBlock.Center}"/>
+                    <DataGridTextColumn Header="{lex:Loc UserId}" Binding="{Binding Id}"
+                        Width="Auto" ElementStyle="{StaticResource SnowyRiver.Styles.TextBlock.Center}"/>
                     <DataGridTemplateColumn Header="{lex:Loc Roles}" Width="2*">
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
@@ -84,5 +86,6 @@
                 </DataGrid.Columns>
             </DataGrid>
         </Grid>
+        <TextBlock Grid.Row="2" Style="{DynamicResource SnowyRiver.Accounts.ListStatus}"/>
     </Grid>
 </UserControl>

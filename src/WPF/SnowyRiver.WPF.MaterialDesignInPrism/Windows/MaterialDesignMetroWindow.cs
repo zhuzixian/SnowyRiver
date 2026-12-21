@@ -13,7 +13,7 @@ public class MaterialDesignMetroWindow : MetroWindow
         StateChanged += MainWindow_OnStateChanged;
         Style = FindResource("MaterialDesignWindow") as Style;
         TitleForeground = FindResource("MaterialDesign.Brush.Primary.Dark.Foreground") as Brush;
-        GlowBrush = FindResource("MahApps.Brushes.Accent") as Brush;
+        SetResourceReference(GlowColorProperty, "MahApps.Colors.Accent");
         FontFamily = new FontFamily("Microsoft YaHei");
         WindowTransitionsEnabled = false;
         SetBinding(TitleProperty, "Title");

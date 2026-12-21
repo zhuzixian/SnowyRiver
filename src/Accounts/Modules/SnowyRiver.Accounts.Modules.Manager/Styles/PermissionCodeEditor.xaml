@@ -1,0 +1,26 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:lex="http://wpflocalizeextension.codeplex.com"
+                    xmlns:controls="clr-namespace:SnowyRiver.WPF.MaterialDesignInPrism.Controls;assembly=SnowyRiver.WPF.MaterialDesignInPrism">
+    <DataTemplate x:Key="PermissionCodeChoices">
+        <controls:ComboBoxFieldEditor Header="{lex:Loc Code}"
+                                      ItemsSource="{Binding AvailablePermissionCodes}"
+                                      SelectedValue="{Binding Model.Code, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+    </DataTemplate>
+
+    <DataTemplate x:Key="PermissionCodeText">
+        <controls:TextFieldEditor Header="{lex:Loc Code}"
+                                  Value="{Binding Model.Code, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"/>
+    </DataTemplate>
+
+    <Style x:Key="SnowyRiver.Accounts.PermissionCodeEditor" TargetType="ContentControl">
+        <Setter Property="Content" Value="{Binding}"/>
+        <Setter Property="ContentTemplate" Value="{StaticResource PermissionCodeChoices}"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding AvailablePermissionCodes}" Value="{x:Null}">
+                <Setter Property="ContentTemplate" Value="{StaticResource PermissionCodeText}"/>
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+</ResourceDictionary>

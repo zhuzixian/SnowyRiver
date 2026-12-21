@@ -1,5 +1,6 @@
 ﻿using MaterialDesignThemes.Wpf;
 using SnowyRiver.WPF.MaterialDesignInPrism.Service;
+using System.Diagnostics;
 
 namespace SnowyRiver.WPF.MaterialDesignInPrism.Mvvm;
 
@@ -13,25 +14,62 @@ public class DialogViewModelBase : DialogViewModelBase<object>
 
 public abstract class DialogViewModelBase<T> : ViewModelBase, IDialogHostAware, IDialogAware
 {
+    private object? _activeCompletion;
+
     public virtual object? IdentifierName { get; set; } = null;
 
     public virtual bool CanConfirm => true;
     public virtual bool CanCancel => true;
 
-    public virtual DelegateCommand ConfirmCommand => field 
-        ??= new DelegateCommand(async () =>
-    {
-        var value = await ConfirmAsync();
-        Close(new Models.DialogResult<T>(ButtonResult.OK, value));
-    })
-    .ObservesCanExecute(() => CanConfirm);
+    public virtual DelegateCommand ConfirmCommand
+        => field ??= new DelegateCommand(() => _ = CompleteDialogAsync(ButtonResult.OK),
+                () => CanCompleteDialog(ButtonResult.OK))
+            .ObservesProperty(() => CanConfirm)
+            .ObservesProperty(() => IsCompletingDialog);
 
-    public virtual DelegateCommand CancelCommand => field ??= new DelegateCommand(async () =>
+    public virtual DelegateCommand CancelCommand
+        => field ??= new DelegateCommand(() => _ = CompleteDialogAsync(ButtonResult.Cancel),
+                () => CanCompleteDialog(ButtonResult.Cancel))
+            .ObservesProperty(() => CanCancel)
+            .ObservesProperty(() => IsCompletingDialog);
+
+    private bool IsCompletingDialog => _activeCompletion is not null;
+
+    private bool CanCompleteDialog(ButtonResult result)
+        => !IsCompletingDialog && (result == ButtonResult.OK ? CanConfirm : CanCancel);
+
+    private async Task CompleteDialogAsync(ButtonResult result)
     {
-        await CancelAsync();
-        Close(new Models.DialogResult<T>(ButtonResult.Cancel));
-    })
-    .ObservesCanExecute(() => CanCancel);
+        if (!CanCompleteDialog(result)) return;
+
+        var completion = new object();
+        try
+        {
+            SetProperty(ref _activeCompletion, completion, nameof(IsCompletingDialog));
+            if (!ReferenceEquals(_activeCompletion, completion)) return;
+
+            T? value = default;
+            if (result == ButtonResult.OK)
+                value = await ConfirmAsync();
+            else
+                await CancelAsync();
+
+            if (ReferenceEquals(_activeCompletion, completion))
+                Close(new Models.DialogResult<T>(result, value));
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("Could not complete dialog action {0} ({1}).", result, ex.GetType().Name);
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeCompletion, completion))
+                SetProperty(ref _activeCompletion, null, nameof(IsCompletingDialog));
+        }
+    }
 
     protected virtual async Task CancelAsync(CancellationToken cancellationToken = default)
     {
@@ -54,8 +92,9 @@ public abstract class DialogViewModelBase<T> : ViewModelBase, IDialogHostAware, 
 
     public virtual bool CanCloseDialog() => true;
 
-    public void OnDialogClosed()
+    public virtual void OnDialogClosed()
     {
+        SetProperty(ref _activeCompletion, null, nameof(IsCompletingDialog));
     }
 
     public virtual void OnDialogOpened(IDialogParameters parameters)

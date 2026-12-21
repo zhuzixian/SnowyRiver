@@ -12,5 +12,5 @@ public class Entity<TKey>:IEntity<TKey>
         Id = id;
     }
 
-    public TKey Id { get;  set; }
+    public TKey Id { get; set; } = default!;
 }

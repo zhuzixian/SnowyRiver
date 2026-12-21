@@ -39,25 +39,33 @@ internal static class FontRegistry
         if (!options.EnableSystemFontScan) return;
         lock (_lock)
         {
-            if (_systemScanned) return;
-            _systemScanned = true;
-            try
+            if (!_systemScanned)
             {
-                foreach (var dir in EnumerateFontDirs())
+                _systemScanned = true;
+                ScanSystemFonts(log, diag);
+            }
+
+            EnsureCjkFallbacks(options);
+        }
+    }
+
+    private static void ScanSystemFonts(ILogger? log, ConversionDiagnostics? diag)
+    {
+        try
+        {
+            foreach (var dir in EnumerateFontDirs())
+            {
+                if (!Directory.Exists(dir)) continue;
+                foreach (var path in EnumerateFontFiles(dir))
                 {
-                    if (!Directory.Exists(dir)) continue;
-                    foreach (var path in EnumerateFontFiles(dir))
-                    {
-                        TryRegisterFile(path, log);
-                    }
+                    TryRegisterFile(path, log);
                 }
-                EnsureCjkFallbacks(options);
             }
-            catch (Exception ex)
-            {
-                log?.LogWarning(ex, "System font scan failed.");
-                diag?.Warn("FONT_SCAN_FAIL", $"系统字体扫描失败：{ex.Message}");
-            }
+        }
+        catch (Exception ex)
+        {
+            log?.LogWarning(ex, "System font scan failed.");
+            diag?.Warn("FONT_SCAN_FAIL", $"系统字体扫描失败：{ex.Message}");
         }
     }
 
@@ -103,7 +111,7 @@ internal static class FontRegistry
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            QuestPDF.Drawing.FontManager.RegisterFont(fs);
+            QuestPDF.Drawing.FontManager.RegisterFontFromStream(fs);
         }
         catch (Exception ex)
         {

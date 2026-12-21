@@ -6,8 +6,8 @@ using Prism.Navigation.Regions;
 using SnowyRiver.Accounts.Services.Interfaces;
 using SnowyRiver.EF.DataAccess.Abstractions;
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -31,37 +31,28 @@ public class RoleEditorViewModelBase<
     where TPermissionEntity : SnowyRiver.Accounts.Domain.Entities.Permission<TUserEntity, TRoleEntity, TTeamEntity, TPermissionEntity>
     where TPermission : Permission<TUser, TRole, TTeam, TPermission>, new()
 {
-    public override async void OnNavigatedTo(NavigationContext navigationContext)
-    {
-        try
-        {
-            base.OnNavigatedTo(navigationContext);
+    private HashSet<Guid>? _originalPermissionIds;
 
-            using var unitOfWork = UnitOfWorkFactory.Create();
-            var permissionRepository = unitOfWork.Repository<TPermissionEntity>();
-            var permissionQuery = permissionRepository.MultipleResultQuery();
-            var permissions = await permissionRepository.SearchAsync(permissionQuery);
-            if (permissions != null)
-            {
-                Permissions = await Mapper.From(permissions)
-                    .AdaptToTypeAsync<ObservableCollection<TPermission>>();
-                foreach (var permission in Permissions)
-                {
-                    permission.IsSelected = Model.Permissions.Any(x => x.Id == permission.Id);
-                }
-            }
-        }
-        catch (Exception e)
-        {
-            //
-        }
+    protected override async Task LoadOptionsAsync(CancellationToken cancellationToken)
+    {
+        _originalPermissionIds = null;
+        Permissions = [];
+        using var unitOfWork = UnitOfWorkFactory.Create();
+        var permissions = await ReadOptionsAsync<TPermissionEntity, TPermission>(unitOfWork, Model.Permissions,
+            cancellationToken);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        _originalPermissionIds = GetSelectedIds(permissions);
+        Permissions = permissions;
     }
 
     protected override async Task AddAsync(IUnitOfWork unitOfWork, CancellationToken cancellationToken = default)
     {
         var entity = await Mapper.From(Model)
             .AdaptToTypeAsync<TRoleEntity>();
+        entity.Permissions.Clear();
         await UpdateAsync(unitOfWork, entity.Permissions, Permissions, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         await unitOfWork.Repository<TRoleEntity>().AddAsync(entity, cancellationToken);
     }
 
@@ -71,12 +62,10 @@ public class RoleEditorViewModelBase<
         var roleRepository = unitOfWork.Repository<TRoleEntity>();
         var entity = await roleRepository.SingleOrDefaultAsync(roleRepository.SingleResultQuery()
                 .Include(x => x.Include(e => e.Permissions))
-                .AndFilter(x => x.Id == Model.Id), cancellationToken);
-        if (entity != null)
-        {
-            entity.Name = Model.Name;
-            await UpdateAsync(unitOfWork, entity.Permissions, Permissions, cancellationToken);
-        }
+                .AndFilter(x => x.Id == Model.Id), cancellationToken)
+            ?? throw new DbUpdateConcurrencyException("The role no longer exists.");
+        entity.Name = GetNameForSave(entity.Name);
+        await UpdateAsync(unitOfWork, entity.Permissions, Permissions, _originalPermissionIds, cancellationToken);
     }
 
     public ObservableCollection<TPermission> Permissions

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms</value></resheader>
+  <data name="Migrating" xml:space="preserve"><value>Preparing the database…</value></data>
+  <data name="MigrationFailed" xml:space="preserve"><value>Could not prepare the database. Check the connection and access permissions, then retry.</value></data>
+  <data name="OpeningNextPage" xml:space="preserve"><value>Continuing startup…</value></data>
+  <data name="NavigationFailed" xml:space="preserve"><value>The database is ready. Could not open the next page. Please retry.</value></data>
+  <data name="Retry" xml:space="preserve"><value>Retry</value></data>
+  <data name="Initializing" xml:space="preserve"><value>Initializing the application…</value></data>
+  <data name="InitializationFailed" xml:space="preserve"><value>Could not initialize the application. Please retry.</value></data>
+  <data name="OpeningMainView" xml:space="preserve"><value>Opening the main window…</value></data>
+  <data name="MainViewFailed" xml:space="preserve"><value>Could not open the main window. Please retry.</value></data>
+  <data name="Starting" xml:space="preserve"><value>Starting the application…</value></data>
+  <data name="WelcomeNavigationFailed" xml:space="preserve"><value>Could not continue startup. Please retry.</value></data>
+</root>

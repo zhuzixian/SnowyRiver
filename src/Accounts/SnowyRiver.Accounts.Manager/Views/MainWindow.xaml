@@ -13,13 +13,18 @@
                            lex:ResxLocalizationProvider.DefaultAssembly="SnowyRiver.Accounts.Manager"
                            lex:ResxLocalizationProvider.DefaultDictionary="Resources"
                            Title="{lex:Loc ProductName}" Height="350" Width="525"> 
+    <windows:MaterialDesignMetroWindow.Resources>
+        <materialDesign:BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter"/>
+        <materialDesign:BooleanToVisibilityConverter x:Key="InverseBooleanToVisibilityConverter"
+                                                     FalseValue="Visible" TrueValue="Collapsed"/>
+    </windows:MaterialDesignMetroWindow.Resources>
     <b:Interaction.Triggers>
         <b:EventTrigger EventName="Loaded">
             <b:InvokeCommandAction Command="{Binding HandleLoadedCommand}" />
         </b:EventTrigger>
     </b:Interaction.Triggers>
     <windows:MaterialDesignMetroWindow.RightWindowCommands>
-        <mah:WindowCommands>
+        <mah:WindowCommands Visibility="{Binding IsMainViewReady, Converter={StaticResource BooleanToVisibilityConverter}}">
             <mah:WindowCommands.Resources>
                 <Style TargetType="materialDesign:PackIcon">
                     <Setter Property="Margin" Value="0, 0, 6, 0"/>
@@ -28,19 +33,15 @@
                 <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
                     <Setter Property="VerticalAlignment" Value="Center"/>
                 </Style>
-                <materialDesign:BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter"/>
-                <materialDesign:BooleanToVisibilityConverter x:Key="InverseBooleanToVisibilityConverter"
-                                                             FalseValue="Visible" TrueValue="Collapsed"/>
             </mah:WindowCommands.Resources>
-            <Button Command="{Binding NavigationToAccountCommand}"
-                    Visibility="{Binding Authentication.IsAuthenticated,
-                    Converter={StaticResource BooleanToVisibilityConverter}}">
-                <StackPanel Orientation="Horizontal">
-                    <materialDesign:PackIcon Kind="Account"/>
-                    <TextBlock Text="{Binding Authenticator.User.Name}"/>
-                </StackPanel>
-            </Button>
-            <Button Command="{Binding NavigationToLoginCommand}"
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0"
+                        Visibility="{Binding Authentication.IsAuthenticated,
+                        Converter={StaticResource BooleanToVisibilityConverter}}">
+                <materialDesign:PackIcon Kind="Account" VerticalAlignment="Center"/>
+                <TextBlock Text="{Binding Authentication.User.Name}"/>
+            </StackPanel>
+            <Button Command="{Binding NavigationToLoginCommand}" ToolTip="{lex:Loc SignIn}"
+                    AutomationProperties.Name="{lex:Loc SignIn}"
                     Visibility="{Binding Authentication.IsAuthenticated,
                     Converter={StaticResource InverseBooleanToVisibilityConverter}}">
                 <StackPanel Orientation="Horizontal">
@@ -52,6 +53,26 @@
     <materialDesign:DialogHost Identifier="Root">
         <Grid>
             <ContentControl prism:RegionManager.RegionName="{x:Static core:AccountsRegionNames.AccountsManagerViewRegion}" />
+            <Border Background="{Binding Background, RelativeSource={RelativeSource AncestorType=Window}}">
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding StartupMessage}" Value="">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+                <StackPanel Margin="24" MaxWidth="380" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding StartupMessage}" TextWrapping="Wrap"
+                               TextAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+                    <ProgressBar Margin="0,12,0,0" IsIndeterminate="{Binding IsOpeningStartup}"
+                                 Visibility="{Binding IsOpeningStartup, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                    <Button Content="{lex:Loc RetryStartup}" Command="{Binding RetryStartupCommand}"
+                            HorizontalAlignment="Center" Margin="0,12,0,0"
+                            Visibility="{Binding CanRetryStartup, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                </StackPanel>
+            </Border>
         </Grid>
     </materialDesign:DialogHost>
 </windows:MaterialDesignMetroWindow>

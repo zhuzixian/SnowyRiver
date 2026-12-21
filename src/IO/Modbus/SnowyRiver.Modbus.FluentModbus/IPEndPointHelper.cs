@@ -6,35 +6,34 @@ namespace SnowyRiver.Modbus.FluentModbus;
 
 internal static class IpEndPointHelper
 {
+    public const int DefaultPort = 502;
+
     public static bool TryParseEndpoint(ReadOnlySpan<char> value, [NotNullWhen(true)] out IPEndPoint? result)
     {
+        result = null;
         var addressLength = value.Length;
         var lastColonPos = value.LastIndexOf(':');
 
-        if (lastColonPos > 0)
+        // A port can follow a bracketed IPv6 address or an address with a single colon separator.
+        if (lastColonPos > 0 && (value[lastColonPos - 1] == ']' || value.IndexOf(':') == lastColonPos))
         {
-            if (value[lastColonPos - 1] == ']')
-                addressLength = lastColonPos;
-
-            else if (value[..lastColonPos].LastIndexOf(':') == -1)
-                addressLength = lastColonPos;
+            addressLength = lastColonPos;
         }
 
-        if (IPAddress.TryParse(value[..addressLength].ToString(), out var address))
+        var port = (uint)DefaultPort;
+        if (addressLength < value.Length &&
+            (!uint.TryParse(value[(addressLength + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out port) ||
+             port > IPEndPoint.MaxPort))
         {
-            var port = 502U;
-
-            if (addressLength == value.Length ||
-                (uint.TryParse(value[(addressLength + 1)..].ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out port) && port <= 65536))
-
-            {
-                result = new IPEndPoint(address, (int)port);
-                return true;
-            }
+            return false;
         }
 
-        result = default;
+        if (!IPAddress.TryParse(value[..addressLength], out var address))
+        {
+            return false;
+        }
 
-        return false;
+        result = new IPEndPoint(address, (int)port);
+        return true;
     }
 }

@@ -1,16 +1,18 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net11.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
-    <Version>10.0.31</Version>
+    <Version>11.0.0</Version>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="SnowyRiver.Accounts.Tests" />
     <PackageReference Include="akavache" />
     <PackageReference Include="EntityFrameworkCore.Data.UnitOfWork" />
     <PackageReference Include="Mapster" />
     <PackageReference Include="Mapster.Async" />
     <PackageReference Include="Mapster.DependencyInjection" />
+    <PackageReference Include="MaterialDesignThemes" />
     <PackageReference Include="Prism.Wpf" />
     <PackageReference Include="System.Reactive" />
     <PackageReference Include="WPFLocalizeExtension" />
@@ -25,11 +27,6 @@
     <ProjectReference Include="..\..\SnowyRiver.Accounts.Core\SnowyRiver.Accounts.Core.csproj" />
     <ProjectReference Include="..\..\SnowyRiver.Accounts.Domain.Shared\SnowyRiver.Accounts.Domain.Shared.csproj" />
     <ProjectReference Include="..\..\SnowyRiver.Accounts.Domain\SnowyRiver.Accounts.Domain.csproj" />
-  </ItemGroup>
-  <ItemGroup>
-    <Reference Include="MaterialDesignThemes.Wpf">
-      <HintPath>C:\Users\zhuzi\.nuget\packages\materialdesignthemes\5.1.0\lib\net8.0\MaterialDesignThemes.Wpf.dll</HintPath>
-    </Reference>
   </ItemGroup>
   <ItemGroup>
     <Compile Update="Properties\Resources.Designer.cs">

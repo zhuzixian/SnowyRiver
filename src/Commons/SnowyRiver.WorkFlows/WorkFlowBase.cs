@@ -13,7 +13,7 @@ public class WorkFlow<TKey, TState, TStepKey, TStep, TStepState>
     {
         get;
         set => SetProperty(ref field, value);
-    }
+    } = default!;
 
     [TrackHistory]
     public string Name

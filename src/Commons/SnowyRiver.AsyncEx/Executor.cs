@@ -13,6 +13,7 @@ public static partial class Executor
         ArgumentNullException.ThrowIfNull(action);
 
         using var lockerDisposable = await locker.LockAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         await action().ConfigureAwait(false);
     }
 
@@ -22,6 +23,7 @@ public static partial class Executor
         ArgumentNullException.ThrowIfNull(task);
 
         using var lockerDisposable = await locker.LockAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         return await task().ConfigureAwait(false);
     }
 
@@ -31,6 +33,7 @@ public static partial class Executor
         ArgumentNullException.ThrowIfNull(action);
 
         using var lockerDisposable = await locker.LockAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         await action().ConfigureAwait(false);
     }
 
@@ -40,6 +43,7 @@ public static partial class Executor
         ArgumentNullException.ThrowIfNull(task);
 
         using var lockerDisposable = await locker.LockAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         return await task().ConfigureAwait(false);
     }
 
@@ -69,6 +73,7 @@ public static partial class Executor
         await locker.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             await action().ConfigureAwait(false);
         }
         finally
@@ -94,6 +99,7 @@ public static partial class Executor
         await locker.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             return await action().ConfigureAwait(false);
         }
         finally

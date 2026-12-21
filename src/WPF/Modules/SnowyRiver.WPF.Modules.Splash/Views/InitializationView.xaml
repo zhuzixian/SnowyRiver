@@ -3,6 +3,7 @@
                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                    xmlns:prism="http://prismlibrary.com/"
                    xmlns:splash="clr-namespace:SnowyRiver.WPF.Modules.Splash"
+                   xmlns:views="clr-namespace:SnowyRiver.WPF.Modules.Splash.Views"
                    prism:ViewModelLocator.AutoWireViewModel="True" 
                    prism:RegionManager.RegionManager="{Binding RegionManager}">
     <Grid>
@@ -11,15 +12,6 @@
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
         <ContentControl prism:RegionManager.RegionName="{x:Static splash:RegionNames.InitializationViewProductInfosRegion}"/>
-        <StackPanel Grid.Row="1" Orientation="Vertical" VerticalAlignment="Bottom">
-            <TextBlock Text="{Binding ProgressMessage}"
-                       Style="{StaticResource MaterialDesignBody2TextBlock}"
-                       Foreground="{DynamicResource MaterialDesign.Brush.Primary}"
-                       HorizontalAlignment="Center"/>
-            <ProgressBar IsIndeterminate="{Binding IsProgressIndeterminate}"
-                         Value="{Binding ProgressValue}"
-                         Maximum="{Binding ProgressMaximum}"
-                         Margin="0, 6, 0, 0"/>
-        </StackPanel>
+        <views:StartupProgress Grid.Row="1" VerticalAlignment="Bottom"/>
     </Grid>
 </UserControl>

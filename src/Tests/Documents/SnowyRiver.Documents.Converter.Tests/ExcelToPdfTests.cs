@@ -14,7 +14,8 @@ public class ExcelToPdfTests
         using var pdfStream = new MemoryStream();
 
         var converter = new DocumentConverter();
-        converter.Convert(xlsxStream, DocFormat.Excel, pdfStream, DocFormat.Pdf);
+        converter.Convert(xlsxStream, DocFormat.Excel, pdfStream, DocFormat.Pdf,
+            options: null, cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.True(pdfStream.Length > 0);
         var bytes = pdfStream.ToArray();

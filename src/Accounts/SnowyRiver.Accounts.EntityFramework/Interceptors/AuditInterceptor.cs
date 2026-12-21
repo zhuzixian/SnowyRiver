@@ -39,22 +39,24 @@ public class AuditInterceptor<TUser, TRole, TTeam, TPermission,
                 or EntityState.Deleted)
             .ToList();
 
+        var audit = CurrentAudit;
         foreach (var history in from entityEntry in entries
                  let entity = entityEntry.Entity
                  let propertyValues = entityEntry.CurrentValues.Clone()
                  let snapshot = (TEntity)propertyValues.ToObject()
+                 let actor = audit.Actor
                  select new TEntityHistory
                  {
                      EntityId = entity.Id,
                      Action = entityEntry.State.ToString(),
                      SnapShot = snapshot,
-                     CreationTime = DateTime.Now,
-                     CreatorUserId = CurrentUserServices.UserId,
-                     CreatorTeamId = CurrentUserServices.TeamId,
-                     LastModifierUserId = CurrentUserServices.UserId,
-                     LastModifierTeamId = CurrentUserServices.TeamId,
-                     UserId = CurrentUserServices.UserId,
-                     TeamId = CurrentUserServices.TeamId
+                     CreationTime = audit.Timestamp,
+                     CreatorUserId = actor.UserId,
+                     CreatorTeamId = actor.TeamId,
+                     LastModifierUserId = actor.UserId,
+                     LastModifierTeamId = actor.TeamId,
+                     UserId = actor.UserId,
+                     TeamId = actor.TeamId
                  })
         {
             context.Set<TEntityHistory>().Add(history);

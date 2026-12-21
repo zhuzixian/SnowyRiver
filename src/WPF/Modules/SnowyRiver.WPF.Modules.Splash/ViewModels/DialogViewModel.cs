@@ -33,5 +33,19 @@ public class DialogViewModel(IRegionManager regionManager) : MaterialDesignInPri
 
 public class SplashDialogResult
 {
-    public string? Value { get; set; }
+    private readonly TaskCompletionSource<string> _selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public string? Value
+    {
+        get;
+        set
+        {
+            field = value;
+            if (!string.IsNullOrEmpty(value)) _selection.TrySetResult(value);
+        }
+    }
+
+    internal Task<string> Selection => _selection.Task;
+
+    internal void Cancel() => _selection.TrySetCanceled();
 }

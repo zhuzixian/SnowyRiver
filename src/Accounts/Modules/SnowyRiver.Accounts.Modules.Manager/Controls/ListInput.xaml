@@ -9,35 +9,48 @@
              xmlns:materialDesign="http://materialdesigninxaml.net/winfx/xaml/themes"
              mc:Ignorable="d" 
              d:DesignHeight="450" d:DesignWidth="800">
-    <StackPanel Orientation="Vertical">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
         <TextBlock Text="{Binding Header, RelativeSource={RelativeSource AncestorType=controls:ListInput}}" 
                    HorizontalAlignment="Center" 
                    Height="{Binding HeaderHeight, RelativeSource={RelativeSource AncestorType=controls:ListInput}}"
                    FontSize="{Binding FontSize, RelativeSource={RelativeSource AncestorType=controls:ListInput}}"/>
-        <TextBox Text="{Binding SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged,
+        <TextBox Grid.Row="1" Text="{Binding SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged,
                     RelativeSource={RelativeSource AncestorType=controls:ListInput}}"
-                    TextChanged="SearchTextBox_OnTextChanged"
                     VerticalContentAlignment="Center"
                     mah:TextBoxHelper.ClearTextButton="True"
                     mah:TextBoxHelper.Watermark="{lex:Loc Search}" />
-        <ListBox Margin="0, 24, 0, 0"
-                              ItemsSource="{Binding SearchResult, RelativeSource={RelativeSource AncestorType=controls:ListInput}}"
-                              SelectionMode="Multiple">
-            <ListBox.ItemContainerStyle>
-                <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
-                    <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}"/>
-                </Style>
-            </ListBox.ItemContainerStyle>
-            <ListBox.ItemTemplate>
+        <ItemsControl x:Name="FilteredItems" Grid.Row="2" Margin="0, 24, 0, 0"
+                      VirtualizingPanel.IsVirtualizing="True"
+                      VirtualizingPanel.VirtualizationMode="Recycling"
+                      VirtualizingPanel.ScrollUnit="Pixel"
+                      ItemsSource="{Binding SearchResult, RelativeSource={RelativeSource AncestorType=controls:ListInput}}">
+            <ItemsControl.Template>
+                <ControlTemplate TargetType="ItemsControl">
+                    <ScrollViewer x:Name="ItemsScrollViewer" CanContentScroll="True" Focusable="False"
+                                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <ItemsPresenter/>
+                    </ScrollViewer>
+                </ControlTemplate>
+            </ItemsControl.Template>
+            <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <VirtualizingStackPanel/>
+                </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
                 <DataTemplate>
-                    <CheckBox Margin="0, 6" Name="CheckBox" 
-                                              Content="{Binding Name}"
-                                              VerticalAlignment="Center" VerticalContentAlignment="Center"
-                                              IsChecked="{Binding IsSelected, Mode=TwoWay, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"
-                                              FontSize="{Binding FontSize, RelativeSource={RelativeSource AncestorType=controls:ListInput}}"
-                                              materialDesign:CheckBoxAssist.CheckBoxSize="{Binding FontSize, RelativeSource={RelativeSource Self}}"/>
+                    <CheckBox Margin="0, 6" Content="{Binding Name}"
+                              VerticalAlignment="Center" VerticalContentAlignment="Center"
+                              IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                              FontSize="{Binding FontSize, RelativeSource={RelativeSource AncestorType=controls:ListInput}}"
+                              materialDesign:CheckBoxAssist.CheckBoxSize="{Binding FontSize, RelativeSource={RelativeSource Self}}"/>
                 </DataTemplate>
-            </ListBox.ItemTemplate>
-        </ListBox>
-    </StackPanel>
+            </ItemsControl.ItemTemplate>
+        </ItemsControl>
+    </Grid>
 </UserControl>

@@ -73,7 +73,7 @@ internal static class EmfWmfHelper
 #else
         // 非 Windows TFM 下没有 GDI+，EMF/WMF 走占位以保证管线不中断。
         diag?.Warn("VECTOR_PLATFORM_UNSUPPORTED",
-            $"[{format ?? "vector"}] 当前 TFM 不支持 GDI+ EMF/WMF 解码（仅 net10.0-windows 可用），已用占位图替代。" +
+            $"[{format ?? "vector"}] 当前 TFM 不支持 GDI+ EMF/WMF 解码（仅 net11.0-windows 可用），已用占位图替代。" +
             (isEmfPlus ? " 检测到 EMF+ 记录。" : string.Empty));
         return CreatePlaceholderPng(format);
 #endif

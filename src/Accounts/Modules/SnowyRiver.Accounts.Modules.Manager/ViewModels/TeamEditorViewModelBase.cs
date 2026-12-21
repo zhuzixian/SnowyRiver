@@ -1,7 +1,11 @@
 ﻿using MapsterMapper;
+using EntityFrameworkCore.UnitOfWork.Interfaces;
+using Microsoft.EntityFrameworkCore;
 using Prism.Navigation.Regions;
 using SnowyRiver.Accounts.Services.Interfaces;
 using SnowyRiver.EF.DataAccess.Abstractions;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace SnowyRiver.Accounts.Modules.Manager.ViewModels;
 public class TeamEditorViewModelBase<
@@ -22,4 +26,12 @@ public class TeamEditorViewModelBase<
     where TPermissionEntity : SnowyRiver.Accounts.Domain.Entities.Permission<TUserEntity, TRoleEntity, TTeamEntity, TPermissionEntity>
     where TPermission : Permission<TUser, TRole, TTeam, TPermission>, new()
 {
+    protected override async Task UpdateAsync(IUnitOfWork unitOfWork, CancellationToken cancellationToken = default)
+    {
+        var repository = unitOfWork.Repository<TTeamEntity>();
+        var team = await repository.SingleOrDefaultAsync(
+            repository.SingleResultQuery().AndFilter(x => x.Id == Model.Id), cancellationToken)
+            ?? throw new DbUpdateConcurrencyException("The team no longer exists.");
+        team.Name = GetNameForSave(team.Name);
+    }
 }

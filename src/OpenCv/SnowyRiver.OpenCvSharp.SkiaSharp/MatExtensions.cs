@@ -5,31 +5,46 @@ namespace SnowyRiver.OpenCvSharp.SkiaSharp;
 
 public static class MatExtensions
 {
-    public static SKBitmap ToSkBitmap(this Mat mat)
+    public static unsafe SKBitmap ToSkBitmap(this Mat mat)
     {
+        ArgumentNullException.ThrowIfNull(mat);
         if (mat.Empty())
             throw new ArgumentException("Mat is empty", nameof(mat));
+        if (mat.Dims != 2)
+            throw new ArgumentException("Mat must be a two-dimensional image.", nameof(mat));
 
-        var colorType = mat.Channels() switch
+        var type = mat.Type();
+        var colorType = type == MatType.CV_8UC1 ? SKColorType.Gray8
+            : type == MatType.CV_8UC3 ? SKColorType.Rgb888x
+            : type == MatType.CV_8UC4 ? SKColorType.Bgra8888
+            : throw new NotSupportedException($"Unsupported Mat type: {type}. Expected CV_8UC1, CV_8UC3 or CV_8UC4.");
+        var alphaType = colorType == SKColorType.Bgra8888 ? SKAlphaType.Unpremul : SKAlphaType.Opaque;
+        using var convertedMat = type == MatType.CV_8UC3 ? mat.CvtColor(ColorConversionCodes.BGR2RGBA) : null;
+        var source = convertedMat ?? mat;
+        var width = source.Width;
+        var height = source.Height;
+        var rowBytes = checked((int)(width * (long)source.ElemSize()));
+
+        var bitmap = new SKBitmap(width, height, colorType, alphaType);
+        try
         {
-            1 => SKColorType.Gray8,
-            3 => SKColorType.Rgb888x,
-            4 => SKColorType.Bgra8888,
-            _ => throw new NotSupportedException($"Unsupported channel count: {mat.Channels()}")
-        };
+            var pixels = bitmap.GetPixelSpan();
+            var destinationStride = bitmap.RowBytes;
+            if (source.Step() < rowBytes || destinationStride < rowBytes || pixels.IsEmpty)
+                throw new InvalidOperationException("The image buffers cannot hold a full pixel row.");
 
-        var bitmap = new SKBitmap(mat.Width, mat.Height, colorType, SKAlphaType.Unpremul);
+            for (var row = 0; row < height; row++)
+            {
+                var sourceRow = new ReadOnlySpan<byte>(source.Ptr(row).ToPointer(), rowBytes);
+                sourceRow.CopyTo(pixels.Slice(checked(row * destinationStride), rowBytes));
+            }
 
-        // 转换颜色空间（如果需要）
-        using var convertedMat = mat.Channels() == 3
-            ? mat.CvtColor(ColorConversionCodes.BGR2RGBA)
-            : mat.Clone();
-
-        // 复制像素数据
-        var bytes = new byte[convertedMat.Total() * convertedMat.ElemSize()];
-        System.Runtime.InteropServices.Marshal.Copy(convertedMat.Data, bytes, 0, bytes.Length);
-        System.Runtime.InteropServices.Marshal.Copy(bytes, 0, bitmap.GetPixels(), bytes.Length);
-
-        return bitmap;
+            return bitmap;
+        }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
     }
 }

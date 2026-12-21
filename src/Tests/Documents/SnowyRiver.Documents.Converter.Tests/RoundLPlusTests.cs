@@ -136,7 +136,7 @@ public class RoundLPlusTests
         using var docx = BuildDocxWithEquation();
         using var pdf = new MemoryStream();
         var converter = new DocumentConverter();
-        converter.Convert(docx, DocFormat.Word, pdf, DocFormat.Pdf, options);
+        converter.Convert(docx, DocFormat.Word, pdf, DocFormat.Pdf, options, TestContext.Current.CancellationToken);
 
         Assert.True(pdf.Length > 0);
         Assert.True(fake.MathMLCalls + fake.LinearCalls > 0,

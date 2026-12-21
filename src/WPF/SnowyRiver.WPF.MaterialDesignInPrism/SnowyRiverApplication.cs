@@ -42,8 +42,9 @@ public abstract class SnowyRiverApplication : PrismApplication
     {
         var serviceCollection = new ServiceCollection();
         ConfigureServices(serviceCollection);
-        return new DryIocContainerExtension(new Container(CreateContainerRules())
-            .WithDependencyInjectionAdapter(serviceCollection));
+        var container = new Container(CreateContainerRules())
+            .WithDependencyInjectionAdapter(serviceCollection);
+        return new DryIocContainerExtension(container);
     }
 
     protected virtual void ConfigureServices(IServiceCollection services)

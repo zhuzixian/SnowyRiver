@@ -52,11 +52,17 @@ public class NotifyPropertyChangedObject : INotifyPropertyChanged
     /// desired value.</returns>
     protected virtual bool SetProperty<T>(ref T storage, T value, [CallerMemberName] string? propertyName = null)
     {
+        if (!TryUpdateValue(ref storage, value)) return false;
+
+        RaisePropertyChanged(propertyName);
+        return true;
+    }
+
+    private protected static bool TryUpdateValue<T>(ref T storage, T value)
+    {
         if (EqualityComparer<T>.Default.Equals(storage, value)) return false;
 
         storage = value;
-        RaisePropertyChanged(propertyName);
-
         return true;
     }
 

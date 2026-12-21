@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Specialized;
+using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading.Tasks;
 using Prism.Navigation;
 using Prism.Navigation.Regions;
@@ -45,13 +48,46 @@ public abstract class SplashContentViewModel(IRegionManager regionManager) : Reg
                 navigationParameters.Add(parameter.Key, parameter.Value!);
             }
         }
-        RegionManager.RequestNavigate(RegionNames.SplashContentRegion, view, navigationParameters);
-        while (string.IsNullOrEmpty(dialogResult.Value))
+        var opening = new TaskCompletionSource<NavigationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        IViewsCollection? activeViews = null;
+        object? dialogView = null;
+        try
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(200));
+            RegionManager.RequestNavigate(RegionNames.SplashContentRegion, view, OnOpened, navigationParameters);
+            var navigation = await opening.Task;
+            if (!navigation.Success)
+            {
+                if (navigation.Exception is { } error) ExceptionDispatchInfo.Throw(error);
+                throw new InvalidOperationException($"Could not open the startup dialog '{view}'.");
+            }
+
+            return await dialogResult.Selection;
+        }
+        finally
+        {
+            if (activeViews is not null) activeViews.CollectionChanged -= OnActiveViewsChanged;
         }
 
-        return dialogResult.Value!;
+        void OnOpened(NavigationResult result)
+        {
+            if (opening.Task.IsCompleted) return;
+
+            if (result.Success && result.Context?.NavigationService?.Region?.ActiveViews is { } views
+                && views.Take(2).ToArray() is [var activeDialog])
+            {
+                activeViews = views;
+                dialogView = activeDialog;
+                views.CollectionChanged += OnActiveViewsChanged;
+            }
+
+            opening.TrySetResult(result);
+        }
+
+        void OnActiveViewsChanged(object? sender, NotifyCollectionChangedEventArgs args)
+        {
+            if (activeViews is not null && !activeViews.Any(active => ReferenceEquals(active, dialogView)))
+                dialogResult.Cancel();
+        }
     }
 
 

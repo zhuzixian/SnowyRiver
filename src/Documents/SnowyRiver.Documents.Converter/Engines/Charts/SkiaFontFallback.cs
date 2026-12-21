@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
 using SkiaSharp;
 
 namespace SnowyRiver.Documents.Converter.Engines.Charts;
@@ -23,70 +25,59 @@ internal static class SkiaFontFallback
         return SKTypeface.Default;
     }
 
-    /// <summary>
-    /// 给定一段文本与主字体，返回适合该文本的字体。如果主字体不能渲染其中的某个非 ASCII 字符，
-    /// 则在 CJK 候选族中找到第一个能渲染的字体；找不到时回退到 SkiaSharp 内置匹配。
-    /// </summary>
-    public static SKTypeface ResolveForText(string? fontFamily, string text)
+    internal readonly record struct FontRun(string Text, SKTypeface Typeface);
+
+    public static IEnumerable<FontRun> GetRuns(SKFont primary, string text)
     {
-        var primary = ResolvePrimary(fontFamily);
-        if (string.IsNullOrEmpty(text)) return primary;
-
-        // 快速路径：纯 ASCII 直接用主字体
-        bool needFallback = false;
-        for (int i = 0; i < text.Length; i++)
+        if (FindMissingGlyph(primary, text) < 0)
         {
-            if (text[i] > 0x7F) { needFallback = true; break; }
+            if (text.Length > 0) yield return new FontRun(text, primary.Typeface);
+            yield break;
         }
-        if (!needFallback) return primary;
 
-        // 找到第一个非 ASCII 字符，针对它做匹配
-        int rune = 0;
-        foreach (var r in EnumerateRunes(text))
+        var runStart = 0;
+        var runTypeface = primary.Typeface;
+        for (var index = 0; index < text.Length;)
         {
-            if (r > 0x7F) { rune = r; break; }
+            // Keep surrogate pairs and combining characters in the same run.
+            var length = StringInfo.GetNextTextElementLength(text.AsSpan(index));
+            var next = ResolveTextElement(primary, text.AsSpan(index, length));
+            if (!ReferenceEquals(next, runTypeface))
+            {
+                if (index > runStart) yield return new FontRun(text[runStart..index], runTypeface);
+                runTypeface = next;
+                runStart = index;
+            }
+            index += length;
         }
-        if (rune == 0) return primary;
+        yield return new FontRun(text[runStart..], runTypeface);
+    }
 
-        if (CanRender(primary, rune)) return primary;
-
+    private static SKTypeface ResolveTextElement(SKFont primary, ReadOnlySpan<char> element)
+    {
+        var missing = FindMissingGlyph(primary, element);
+        if (missing < 0) return primary.Typeface;
         foreach (var fam in FontRegistry.CjkFallbackCandidates)
         {
             var tf = _cache.GetOrAdd(fam, n => SKTypeface.FromFamilyName(n));
-            if (tf != null && CanRender(tf, rune)) return tf;
+            if (tf is null) continue;
+            using var candidate = new SKFont(tf);
+            if (FindMissingGlyph(candidate, element) < 0) return tf;
         }
 
-        // 最后兜底：让 Skia 自动匹配
-        try
-        {
-            var fm = SKFontManager.Default;
-            var match = fm.MatchCharacter(rune);
-            if (match != null) return match;
-        }
-        catch { }
-        return primary;
+        var match = SKFontManager.Default.MatchCharacter(missing);
+        using var matchedFont = match is null ? null : new SKFont(match);
+        return matchedFont is not null && FindMissingGlyph(matchedFont, element) < 0 ? match! : primary.Typeface;
     }
 
-    private static bool CanRender(SKTypeface tf, int codepoint)
+    private static int FindMissingGlyph(SKFont font, ReadOnlySpan<char> text)
     {
-        try { return tf.GetGlyph(codepoint) != 0; }
-        catch { return false; }
-    }
-
-    private static IEnumerable<int> EnumerateRunes(string s)
-    {
-        for (int i = 0; i < s.Length; i++)
+        foreach (var rune in text.EnumerateRunes())
         {
-            char c = s[i];
-            if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
-            {
-                yield return char.ConvertToUtf32(c, s[i + 1]);
-                i++;
-            }
-            else
-            {
-                yield return c;
-            }
+            if (Rune.GetUnicodeCategory(rune) is UnicodeCategory.Format or UnicodeCategory.Control ||
+                rune.Value is >= 0xFE00 and <= 0xFE0F or >= 0xE0100 and <= 0xE01EF) continue;
+            if (font.GetGlyph(rune.Value) == 0) return rune.Value;
         }
+        return -1;
     }
 }

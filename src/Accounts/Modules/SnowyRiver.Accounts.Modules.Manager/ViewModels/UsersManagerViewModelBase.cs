@@ -1,6 +1,7 @@
 ﻿using System.Threading.Tasks;
 using EntityFrameworkCore.QueryBuilder.Interfaces;
 using EntityFrameworkCore.Repository.Interfaces;
+using Mapster;
 using MapsterMapper;
 using Microsoft.EntityFrameworkCore;
 using Prism.Navigation;
@@ -36,24 +37,35 @@ public class UsersManagerViewModelBase<
         base.OnNavigatedTo(navigationContext);
     }
 
-    protected override async Task NavigateToPermissionEditorViewAsync(TUser model)
+    protected override Task NavigateToPermissionEditorViewAsync(TUser model)
     {
         var parameters = new NavigationParameters
         {
             { "Model", model },
             { nameof(TeamsEnable),  TeamsEnable },
         };
-        RegionManager.RequestNavigate(ManagerViewRegion, EditorView, parameters);
-        await Task.CompletedTask;
+        return RequestEditorNavigationAsync(parameters);
+    }
+
+    protected override void ConfigureEditCopy(TypeAdapterConfig config)
+    {
+        base.ConfigureEditCopy(config);
+        config.ForType<TUser, TUser>().Ignore(model => model.Password, model => model.PasswordSalt, model => model.NewPassword);
+        config.ForType<TRole, TRole>().Ignore(model => model.Users);
+        config.ForType<TTeam, TTeam>().Ignore(model => model.Users);
+        config.ForType<TPermission, TPermission>().Ignore(model => model.Roles);
     }
 
     protected override Task<IMultipleResultQuery<TUserEntity>> GetQueryAsync(IRepository<TUserEntity> repository)
     {
         var query = repository.MultipleResultQuery()
             .OrderByDescending(x => x.CreationTime)
-            .Include(x => x.Include(u => u.Teams))
             .Include(x => x.Include(u => u.Roles)
                 .ThenInclude(r => r.Permissions));
+        if (TeamsEnable)
+        {
+            query = query.Include(x => x.Include(u => u.Teams));
+        }
         return Task.FromResult(query);
     }
 

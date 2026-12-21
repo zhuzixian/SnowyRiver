@@ -10,10 +10,12 @@
              lex:ResxLocalizationProvider.DefaultDictionary="Resources"
              MinWidth="600" MinHeight="371">
     <controls:Login Message="{Binding Message}"
+                    ProgressMessage="{Binding ProgressMessage}"
                     UserName="{Binding Login.UserName, UpdateSourceTrigger=PropertyChanged, Mode=TwoWay}"
                     Password="{Binding Login.Password, UpdateSourceTrigger=PropertyChanged, Mode=TwoWay}"
                     RememberMe="{Binding RememberMe, UpdateSourceTrigger=PropertyChanged, Mode=TwoWay}"
                     EnableRememberMe="{Binding EnableRememberMe}"
+                    CanEditCredentials="{Binding CanEditCredentials}"
                     ConfirmCommand="{Binding ConfirmCommand}"
                     CancelCommand="{Binding CancelCommand}"/>
 </UserControl>

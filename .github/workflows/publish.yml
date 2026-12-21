@@ -12,6 +12,7 @@ permissions:
 env:
   DOTNET_VERSION: '11.0.x'
   BUILD_CONFIGURATION: Release
+  REGRESSION_TRX_PREFIX: non-hardware-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   verify:
@@ -59,7 +60,7 @@ jobs:
       - name: Test Windows verification reuse rules
         if: github.ref_type != 'tag' && steps.existing-verification.outputs.run-id == ''
         working-directory: .
-        run: python -B -m unittest discover -s .github/scripts -p 'test_windows_verification.py'
+        run: python -B -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Compare isolated, reordered and empty-directory tests
         id: test-isolation
         if: github.ref_type != 'tag' && steps.existing-verification.outputs.run-id == ''
@@ -79,16 +80,16 @@ jobs:
         run: |
           $version = @()
           if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
-          dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware' --logger 'trx;LogFilePrefix=non-hardware' --settings ../.github/test-regression.runsettings @version
+          dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware' --logger "trx;LogFilePrefix=$env:REGRESSION_TRX_PREFIX" --settings ../.github/test-regression.runsettings @version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B ../.github/scripts/verify-regression-results.py .
+          python -B ../.github/scripts/verify-regression-results.py . $env:REGRESSION_TRX_PREFIX
           exit $LASTEXITCODE
       - name: Upload full regression TRX reports on failure
         if: failure() && steps.test-regression.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: non-hardware-regression-trx-${{ github.run_attempt }}
-          path: src/**/TestResults/**/non-hardware*.trx
+          path: src/**/TestResults/**/${{ env.REGRESSION_TRX_PREFIX }}_*.trx
       - name: Record Windows verification
         id: record-windows-verification
         if: github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository

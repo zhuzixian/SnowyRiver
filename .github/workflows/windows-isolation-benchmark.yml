@@ -1,0 +1,53 @@
+name: Windows isolation scheduling benchmark
+
+on:
+  push:
+    branches: [codex/windows-isolation-overlap-benchmark]
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ matrix.sequence.name }}
+    runs-on: windows-latest
+    timeout-minutes: 26
+    strategy:
+      fail-fast: false
+      matrix:
+        sequence:
+          - name: Serial first
+            order: serial,parallel,parallel,serial
+          - name: Parallel first
+            order: parallel,serial,serial,parallel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Restore and build once
+        working-directory: src
+        run: |
+          dotnet --version
+          dotnet restore SnowyRiver.slnx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build SnowyRiver.slnx --configuration Release --no-restore
+          exit $LASTEXITCODE
+      - name: Compare four rounds with the same build
+        env:
+          ORDER: ${{ matrix.sequence.order }}
+        run: python -B .github/scripts/benchmark-windows-isolation.py
+      - name: Run the non-hardware regression suite
+        working-directory: src
+        run: dotnet test SnowyRiver.slnx --configuration Release --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware'
+      - name: Upload timing and case evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolation-evidence-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/isolation-benchmark
+          retention-days: 7

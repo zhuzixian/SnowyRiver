@@ -1,9 +1,13 @@
-﻿using System.Windows.Media.Animation;
-using System.Windows;
+﻿using System.Windows;
+using System.Windows.Media.Animation;
 
 namespace SnowyRiver.WPF.Animation;
+
 public class BlinkAnimation : Animatable
 {
+    public static readonly DependencyProperty BlinkOpacityProperty =
+        DependencyProperty.Register(nameof(BlinkOpacity), typeof(double), typeof(BlinkAnimation), new PropertyMetadata(0.0));
+
     /// <summary>
     /// 单例，保持所有闪烁的动画同步
     /// </summary>
@@ -15,41 +19,24 @@ public class BlinkAnimation : Animatable
         set => SetValue(BlinkOpacityProperty, value);
     }
 
-    // Using a DependencyProperty as the backing store for BlinkOpacity.  This enables animation, styling, binding, etc...
-    public static readonly DependencyProperty BlinkOpacityProperty =
-        DependencyProperty.Register(nameof(BlinkOpacity), typeof(double), typeof(BlinkAnimation), new PropertyMetadata(0.0));
-
-
-
-    /// <summary>
-    /// 闪烁动画，用于动画同步
-    /// </summary>
-    public BlinkAnimation()
+    public BlinkAnimation() : this(startAnimation: true)
     {
-        try
-        {
-            var doubleAnimation = new DoubleAnimationUsingKeyFrames
-            {
-                RepeatBehavior = RepeatBehavior.Forever,
-                Duration = TimeSpan.FromSeconds(1.5)
-            };
-
-            var frame1 = new DiscreteDoubleKeyFrame(0.0, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(0)));
-            var frame2 = new DiscreteDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(0.75)));
-
-            doubleAnimation.KeyFrames.Add(frame1);
-            doubleAnimation.KeyFrames.Add(frame2);
-
-            BeginAnimation(BlinkOpacityProperty, doubleAnimation);
-        }
-        catch (Exception)
-        {
-            // ignored
-        }
     }
 
-    protected override Freezable CreateInstanceCore()
+    private BlinkAnimation(bool startAnimation)
     {
-        return Instance;
+        if (!startAnimation) return;
+
+        var animation = new DoubleAnimationUsingKeyFrames
+        {
+            RepeatBehavior = RepeatBehavior.Forever,
+            Duration = TimeSpan.FromSeconds(1.5)
+        };
+        animation.KeyFrames.Add(new DiscreteDoubleKeyFrame(0.0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+        animation.KeyFrames.Add(new DiscreteDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(0.75))));
+        BeginAnimation(BlinkOpacityProperty, animation);
     }
+
+    // Freezable copies values into the new instance and leaves animation clocks on the original.
+    protected override Freezable CreateInstanceCore() => new BlinkAnimation(startAnimation: false);
 }

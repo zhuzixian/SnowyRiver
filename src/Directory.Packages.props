@@ -13,6 +13,7 @@
     <PackageVersion Include="FluentValidation" Version="12.2.0" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageVersion Include="OpenCvSharp4" Version="4.14.0.20261127" />
+    <PackageVersion Include="OpenCvSharp4.runtime.win" Version="4.14.0.20261127" />
     <PackageVersion Include="QuestPDF" Version="2026.9.2" />
     <PackageVersion Include="SkiaSharp" Version="4.159.0" />
     <PackageVersion Include="SQLitePCLRaw.lib.e_sqlite3" Version="3.53.3" />

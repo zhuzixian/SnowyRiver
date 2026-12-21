@@ -139,14 +139,15 @@ jobs:
     needs: [verify, backup]
     runs-on: windows-latest
     permissions:
+      contents: read
       actions: read
     concurrency:
       group: publish-nuget
       cancel-in-progress: false
     steps:
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v4
         with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
+          persist-credentials: false
       - name: Check the release artifact reference
         env:
           RELEASE_ARTIFACT_ID: ${{ needs.verify.outputs.release-artifact-id }}
@@ -163,96 +164,6 @@ jobs:
           merge-multiple: true
       - name: Verify existing packages and publish missing packages
         env:
+          GH_TOKEN: ${{ github.token }}
           NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
-        run: |
-          function Get-PackageEntries([string] $path) {
-            $entries = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-            $archive = [IO.Compression.ZipFile]::OpenRead($path)
-            try {
-              foreach ($entry in $archive.Entries) {
-                # NuGet.org adds a repository signature to the uploaded package.
-                if ($entry.FullName -ceq '.signature.p7s' -or $entry.FullName.EndsWith('/')) { continue }
-                $stream = $entry.Open()
-                try {
-                  $entries.Add($entry.FullName, (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash)
-                }
-                finally { $stream.Dispose() }
-              }
-            }
-            finally { $archive.Dispose() }
-            return ,$entries
-          }
-
-          function Test-PublishedPackage($package, [switch] $WaitForIndex) {
-            $attempts = if ($WaitForIndex) { 4 } else { 1 }
-            $download = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetRandomFileName())
-            try {
-              for ($attempt = 1; $attempt -le $attempts; $attempt++) {
-                try {
-                  $status = (Invoke-WebRequest $package.Url -OutFile $download -PassThru -SkipHttpErrorCheck -TimeoutSec 60).StatusCode
-                }
-                catch [System.Net.Http.HttpRequestException], [System.Threading.Tasks.TaskCanceledException] {
-                  if ($attempt -eq $attempts) { throw }
-                  Start-Sleep -Seconds (2 * $attempt)
-                  continue
-                }
-                if ($status -eq 200) {
-                  $expected = Get-PackageEntries $package.Path
-                  $published = Get-PackageEntries $download
-                  $differences = @($expected.Keys | Where-Object {
-                    !$published.ContainsKey($_) -or $expected[$_] -cne $published[$_]
-                  })
-                  if ($expected.Count -ne $published.Count -or $differences.Count -ne 0) {
-                    throw "$($package.Label) exists with different contents. Use the original release artifact or a new version."
-                  }
-                  Write-Host "$($package.Label) already exists with the verified contents."
-                  return $true
-                }
-                if ($attempt -lt $attempts -and ($status -eq 404 -or $status -eq 429 -or $status -ge 500)) {
-                  Start-Sleep -Seconds (2 * $attempt)
-                  continue
-                }
-                if ($status -eq 404) { return $false }
-                throw "Version check for $($package.Label) returned HTTP $status."
-              }
-            }
-            finally {
-              if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download }
-            }
-          }
-
-          $packages = @(Get-ChildItem -LiteralPath nupkgs -Filter '*.nupkg' -File)
-          if ($packages.Count -eq 0) { throw 'The release contains no NuGet packages.' }
-          $toPublish = [System.Collections.Generic.List[object]]::new()
-          $index = Invoke-RestMethod 'https://api.nuget.org/v3/index.json' -TimeoutSec 30
-          $feed = ($index.resources | Where-Object { $_.'@type' -eq 'PackageBaseAddress/3.0.0' } | Select-Object -First 1).'@id'
-          if (-not $feed) { throw 'NuGet.org did not advertise its package content endpoint.' }
-          $feed = $feed.TrimEnd('/') + '/'
-          foreach ($package in $packages) {
-            $archive = [IO.Compression.ZipFile]::OpenRead($package.FullName)
-            try {
-              $manifest = $archive.Entries | Where-Object FullName -Like '*.nuspec' | Select-Object -First 1
-              if (-not $manifest) { throw "Package $($package.Name) has no manifest." }
-              $reader = [IO.StreamReader]::new($manifest.Open())
-              try { [xml]$spec = $reader.ReadToEnd() }
-              finally { $reader.Dispose() }
-            }
-            finally { $archive.Dispose() }
-            $id = $spec.package.metadata.id.ToLowerInvariant()
-            $version = $spec.package.metadata.version.ToLowerInvariant()
-            $releasePackage = @{
-              Label = "Package $id $version"
-              Path = $package.FullName
-              Url = "${feed}${id}/${version}/${id}.${version}.nupkg"
-            }
-            if (!(Test-PublishedPackage $releasePackage)) { $toPublish.Add($releasePackage) }
-          }
-
-          $PSNativeCommandUseErrorActionPreference = $false
-          foreach ($package in $toPublish) {
-            dotnet nuget push $package.Path --source https://api.nuget.org/v3/index.json --api-key $env:NUGET_API_KEY
-            $pushExitCode = $LASTEXITCODE
-            # A failed push can still have reached NuGet.org. Verify the published bytes before continuing.
-            if ($pushExitCode -ne 0 -and !(Test-PublishedPackage $package -WaitForIndex)) { exit $pushExitCode }
-          }
-          exit 0
+        run: ./.github/scripts/Publish-NuGetRelease.ps1

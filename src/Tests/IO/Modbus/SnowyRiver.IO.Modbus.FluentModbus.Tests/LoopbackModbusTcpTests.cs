@@ -69,13 +69,18 @@ public partial class LoopbackModbusTcpTests
 
     private static async Task StopLoopbackServerAsync(ModbusServer server, LoopbackConnections connections)
     {
+        var output = TestContext.Current.TestOutputHelper;
+        var stop = Stopwatch.StartNew();
+        output?.WriteLine("Modbus fixture teardown: server stop started");
         if (server is not ModbusTcpServer tcpServer)
         {
             server.Stop();
+            output?.WriteLine(FormattableString.Invariant($"Modbus fixture teardown: RTU server stopped after {stop.Elapsed.TotalMilliseconds:F1} ms"));
             return;
         }
 
         connections.Dispose();
+        output?.WriteLine("Modbus fixture teardown: listener and peers closed, waiting for TCP handlers");
         var cleanup = Stopwatch.StartNew();
         while (cleanup.Elapsed < TimeSpan.FromSeconds(5))
         {
@@ -88,6 +93,7 @@ public partial class LoopbackModbusTcpTests
                     if (tcpServer.ConnectionCount == 0)
                     {
                         tcpServer.Stop();
+                        output?.WriteLine(FormattableString.Invariant($"Modbus fixture teardown: TCP handlers drained and server stopped after {stop.Elapsed.TotalMilliseconds:F1} ms"));
                         return;
                     }
                 }

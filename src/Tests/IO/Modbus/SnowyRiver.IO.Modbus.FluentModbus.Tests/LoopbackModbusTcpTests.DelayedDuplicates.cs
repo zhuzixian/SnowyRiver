@@ -212,6 +212,7 @@ public partial class LoopbackModbusTcpTests
     [InlineData(true, true)]
     public async Task LateReplyCannotCompleteTheNextMatchingRequest(bool rtuOverTcp, bool isWrite)
     {
+        var timeline = new ModbusTestTimeline(rtuOverTcp);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(8));
         var token = deadline.Token;
@@ -220,7 +221,11 @@ public partial class LoopbackModbusTcpTests
         // Allow the recovery peer to reply under runner load. This test checks reply identity,
         // while the partial-reply tests exercise the shorter idle deadline.
         var (client, ownedTransport) = CreatePartialReplyClient(connections, rtuOverTcp, 1000,
-            Timeout.InfiniteTimeSpan, () => reconnects++);
+            Timeout.InfiniteTimeSpan, () =>
+            {
+                reconnects++;
+                timeline.Mark($"client: automatic reconnect attempt {reconnects} started");
+            });
         using var transport = ownedTransport;
         var function = isWrite ? ModbusFunctionCode.WriteSingleRegister : ModbusFunctionCode.ReadHoldingRegisters;
         var word = isWrite ? DuplicateValue : (ushort)1;
@@ -229,11 +234,13 @@ public partial class LoopbackModbusTcpTests
         {
             client.Connect();
             using var oldPeer = await connections.AcceptTcpClientAsync(token);
+            timeline.Mark("fixture: original connection accepted");
             var oldStream = oldPeer.GetStream();
             var first = StartRequest(DuplicateAddress);
             var request = await ReadRegisterRequest(oldPeer, rtuOverTcp, function, DuplicateAddress, word, token);
             var oldReply = isWrite ? request : MakeRegisterReply(request, rtuOverTcp, DuplicateValue);
             await oldStream.WriteAsync(oldReply, token);
+            timeline.Mark("fixture: original response sent");
             await first.WaitAsync(token);
             if (!isWrite)
                 Assert.Equal(DuplicateValue, Assert.Single(await (Task<ushort[]>)first));
@@ -244,10 +251,12 @@ public partial class LoopbackModbusTcpTests
             var second = StartRequest(nextAddress);
             var available = await Task.WhenAny(oldSocketRequest, newSocket).WaitAsync(token);
             var reused = ReferenceEquals(available, oldSocketRequest) && await oldSocketRequest;
+            timeline.Mark($"fixture: next request uses old socket={reused}");
             if (reused)
             {
                 // The second request is already on the wire before the first reply is repeated.
                 await oldStream.WriteAsync(oldReply, token);
+                timeline.Mark("fixture: late response sent on original socket");
                 if (isWrite)
                     await Assert.ThrowsAsync<ModbusWriteOutcomeUnknownException>(() => second.WaitAsync(token));
                 else
@@ -260,6 +269,7 @@ public partial class LoopbackModbusTcpTests
                 request = await ReadRegisterRequest(isolated, rtuOverTcp, function, nextAddress, word, token);
                 Assert.False(await oldSocketRequest.WaitAsync(token));
                 await TrySendLateReply(oldStream, oldReply, token);
+                timeline.Mark("fixture: late response attempted on retired socket");
                 if (isWrite)
                 {
                     // The isolated server applies the write but never confirms it.
@@ -269,7 +279,9 @@ public partial class LoopbackModbusTcpTests
                 else
                 {
                     await isolatedStream.WriteAsync(MakeRegisterReply(request, rtuOverTcp, CurrentValue), token);
+                    timeline.Mark("fixture: response sent on isolated socket");
                     Assert.Equal(CurrentValue, Assert.Single(await ((Task<ushort[]>)second).WaitAsync(token)));
+                    timeline.Mark("client: isolated read completed");
                     await VerifyFreshRegisterRoundTrip(client, isolated, rtuOverTcp, token, connections);
                     Assert.Equal(3, connections.AcceptedCount);
                     Assert.Equal(0, reconnects);
@@ -287,12 +299,25 @@ public partial class LoopbackModbusTcpTests
             }
 
             using var recovered = await newSocket.WaitAsync(token);
+            timeline.Mark("fixture: recovery connection accepted");
             request = await ReadRegisterRequest(recovered, rtuOverTcp, ModbusFunctionCode.ReadHoldingRegisters,
                 nextAddress, 1, token);
+            timeline.Mark("fixture: recovery read request received");
             var expectedValue = isWrite ? DuplicateValue : CurrentValue;
             await recovered.GetStream().WriteAsync(MakeRegisterReply(request, rtuOverTcp, expectedValue), token);
-            Assert.Equal(expectedValue, Assert.Single(await ((Task<ushort[]>)second).WaitAsync(token)));
+            timeline.Mark("fixture: recovery reply sent");
+            try
+            {
+                Assert.Equal(expectedValue, Assert.Single(await ((Task<ushort[]>)second).WaitAsync(token)));
+            }
+            catch (TimeoutException)
+            {
+                timeline.Mark("client: recovery read timed out");
+                throw;
+            }
+            timeline.Mark("client: recovery read completed");
             await AssertPeerSawEof(oldStream, token);
+            timeline.Mark("fixture: EOF observed on original socket");
             await VerifyFreshRegisterRoundTrip(client, recovered, rtuOverTcp, token, rtuOverTcp ? connections : null);
             Assert.Equal(rtuOverTcp ? 4 : 2, connections.AcceptedCount);
             Assert.Equal(1, reconnects);

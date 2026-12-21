@@ -49,6 +49,7 @@ public partial class LoopbackModbusTcpTests
     [InlineData(true, true)]
     public async Task PeerDisconnectRecoversReadsWithoutReplayingWrites(bool rtuOverTcp, bool loseWriteReply)
     {
+        var timeline = new ModbusTestTimeline(rtuOverTcp);
         const byte unit = ModbusReconnectRegression.Unit;
         const ushort faultAddress = 100;
         const ushort freshAddress = 120;
@@ -104,7 +105,9 @@ public partial class LoopbackModbusTcpTests
         var policy = ModbusRetryPolicies.CreateWithReconnect(1, _ => TimeSpan.Zero, () =>
         {
             automaticReconnects++;
+            timeline.Mark($"client: automatic reconnect {automaticReconnects} started");
             client.Connect();
+            timeline.Mark($"client: automatic reconnect {automaticReconnects} completed");
         });
         using var tcpTransport = rtuOverTcp ? null : new ModbusTcpClient();
         using var rtuTransport = rtuOverTcp ? new ModbusRtuOverTcpClient() : null;
@@ -126,6 +129,7 @@ public partial class LoopbackModbusTcpTests
                 var expected = loseWriteReply ? (ushort)(0x4500 + round) : (ushort)0x1234;
                 requests.Clear();
                 Volatile.Write(ref disconnectNext, 1);
+                timeline.Mark($"fixture: disconnect armed for round {round + 1}");
 
                 if (loseWriteReply)
                 {
@@ -138,6 +142,7 @@ public partial class LoopbackModbusTcpTests
 
                 Assert.Equal(expected, Assert.Single(
                     await client.ReadHoldingRegistersAsync<ushort>(unit, faultAddress, 1, attempt.Token)));
+                timeline.Mark($"client: recovery read completed in round {round + 1}");
                 Assert.Equal(oldConnection + 1, connections.AcceptedCount);
                 Assert.Equal(round + 1, automaticReconnects);
                 Assert.Equal(writesBefore + (loseWriteReply ? 1 : 0), Volatile.Read(ref appliedWrites));

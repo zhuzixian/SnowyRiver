@@ -73,12 +73,19 @@ jobs:
           name: test-isolation-reports
           path: ${{ runner.temp }}/test-isolation
       - name: Run the non-hardware regression suite
+        id: test-regression
         if: steps.existing-verification.outputs.run-id == ''
         run: |
           $version = @()
           if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
-          dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware' @version
+          dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware' --logger 'trx;LogFilePrefix=non-hardware' @version
           exit $LASTEXITCODE
+      - name: Upload full regression TRX reports on failure
+        if: failure() && steps.test-regression.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: non-hardware-regression-trx-${{ github.run_attempt }}
+          path: src/**/TestResults/**/non-hardware*.trx
       - name: Record Windows verification
         id: record-windows-verification
         if: github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository

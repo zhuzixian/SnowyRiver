@@ -82,6 +82,12 @@ jobs:
           if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
           dotnet test SnowyRiver.slnx --configuration $env:BUILD_CONFIGURATION --no-build --no-restore -p:IsTestingPlatformApplication=false --filter 'Category!=Hardware' --logger "trx;LogFilePrefix=$env:REGRESSION_TRX_PREFIX" --settings ../.github/test-regression.runsettings @version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and $env:GITHUB_HEAD_REF -eq 'codex/windows-receipt-rejection-e2e' -and $env:GITHUB_RUN_ATTEMPT -eq '2' -and '${{ github.event.pull_request.head.repo.full_name == github.repository }}' -eq 'true') {
+            $reports = @(Get-ChildItem -LiteralPath 'Tests/Reflection/SnowyRiver.Reflection.Tests/TestResults' -Filter "${env:REGRESSION_TRX_PREFIX}_*.trx" -File)
+            if ($reports.Count -ne 1) { throw 'Expected one current Reflection TRX before fault injection.' }
+            Move-Item -LiteralPath $reports[0].FullName -Destination (Join-Path $env:RUNNER_TEMP 'receipt-rerun-omitted.trx')
+            Write-Host 'RECEIPT_RERUN_FAULT removed the current Reflection TRX on PR attempt 2.'
+          }
           python -B ../.github/scripts/verify-regression-results.py . $env:REGRESSION_TRX_PREFIX
           exit $LASTEXITCODE
       - name: Upload full regression TRX reports on failure

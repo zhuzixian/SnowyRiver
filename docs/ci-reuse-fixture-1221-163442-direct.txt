@@ -1,0 +1,1 @@
+Temporary CI coverage fixture for the direct boundary.

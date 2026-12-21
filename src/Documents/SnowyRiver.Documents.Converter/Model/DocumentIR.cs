@@ -207,6 +207,8 @@ public sealed class IrCell
     public int RowSpan { get; set; } = 1;
     /// <summary>本单元格是否为合并块的从属（不渲染）。</summary>
     public bool Suppressed { get; set; }
+    /// <summary>Word 表格中预留但未定义单元格的网格位置。</summary>
+    internal bool Omitted { get; set; }
     public IrCellStyle Style { get; set; } = new();
     /// <summary>Excel 数字格式化后的显示文本快照（已应用 numFmt + 条件格式颜色）。</summary>
     public string? FormattedText { get; set; }
@@ -214,6 +216,14 @@ public sealed class IrCell
     public string? Hyperlink { get; set; }
     /// <summary>单元格批注文本（Excel Comment / Note）。</summary>
     public string? Comment { get; set; }
+
+    internal IrCell WithSpan(int rows, int columns)
+    {
+        var cell = (IrCell)MemberwiseClone();
+        cell.RowSpan = rows;
+        cell.ColSpan = columns;
+        return cell;
+    }
 }
 
 /// <summary>表格行。</summary>
@@ -232,7 +242,8 @@ public sealed class IrTable
     public List<IrRow> Rows { get; } = new();
     /// <summary>每列宽度（点 pt）；为 null 或空表示均分。</summary>
     public List<double?> ColumnWidthsPt { get; } = new();
-    public int ColumnCount => Rows.Count == 0 ? ColumnWidthsPt.Count : Rows.Max(r => r.Cells.Sum(c => c.ColSpan));
+    public int ColumnCount => Rows.Count == 0 ? ColumnWidthsPt.Count :
+        Math.Max(ColumnWidthsPt.Count, Rows.Max(row => row.Cells.Count));
     /// <summary>表头行数（QuestPDF Table.Header / Excel Print_Titles 重复）。</summary>
     public int HeaderRowCount { get; set; }
     /// <summary>Excel: 重复打印的标题行数（仅头部连续行；当 Print_Titles 行不与 used 区起始对齐时会用作"虚拟头"重复）。</summary>
@@ -320,6 +331,8 @@ public sealed class IrSectionProperties
     public List<int> HorizontalPageBreaks { get; } = new();
     /// <summary>Excel: 人工垂直分页符所在的列号（1 起）。</summary>
     public List<int> VerticalPageBreaks { get; } = new();
+    /// <summary>Excel: 同时横向和纵向分页时先向下排页。</summary>
+    internal bool PrintDownThenOver { get; set; }
     /// <summary>Excel: 是否打印网格线。</summary>
     public bool? PrintGridlines { get; set; }
     /// <summary>Excel: 打印时水平居中。</summary>

@@ -6,6 +6,8 @@ using Microsoft.Extensions.Logging;
 using SnowyRiver.Documents.Converter.Abstractions;
 using SnowyRiver.Documents.Converter.Engines.Charts;
 using SnowyRiver.Documents.Converter.Model;
+using ChartReference = DocumentFormat.OpenXml.Drawing.Charts.ChartReference;
+using Xdr = DocumentFormat.OpenXml.Drawing.Spreadsheet;
 
 namespace SnowyRiver.Documents.Converter.Engines;
 
@@ -20,7 +22,8 @@ internal static class ExcelReader
     public static IrDocument Read(Stream source, ConversionOptions options, ConversionDiagnostics? diagnostics)
         => Read(source, options, diagnostics, null);
 
-    public static IrDocument Read(Stream source, ConversionOptions options, ConversionDiagnostics? diagnostics, string? sourceFileName)
+    public static IrDocument Read(Stream source, ConversionOptions options, ConversionDiagnostics? diagnostics, string? sourceFileName,
+        CancellationToken cancellationToken = default)
     {
         var log = options.LoggerFactory?.CreateLogger("SnowyRiver.Documents.Converter.ExcelReader");
         var ir = new IrDocument
@@ -38,14 +41,17 @@ internal static class ExcelReader
         if (!source.CanSeek)
         {
             owned = new MemoryStream();
-            source.CopyTo(owned);
-            owned.Position = 0;
             wbStream = owned;
         }
         long origPos = wbStream.Position;
 
         try
         {
+            if (owned != null)
+            {
+                DocumentConverter.CopyInput(source, owned, cancellationToken);
+                owned.Position = 0;
+            }
             using var workbook = new XLWorkbook(wbStream);
 
             // 工作簿默认字号（pt）。Excel 默认通常是 10 或 11；用作 PDF 页面的 DefaultTextStyle，
@@ -66,17 +72,18 @@ internal static class ExcelReader
                 catch (Exception ex) { log?.LogDebug(ex, "Recalculate formulas failed; continuing with cached values."); }
             }
 
-            // 复位流后，提前用 OpenXML 抽取所有图表 -> PNG，按工作表名分组。
+            var visibleSheets = workbook.Worksheets.Where(sheet => sheet.Visibility == XLWorksheetVisibility.Visible).ToArray();
+            var printAreasBySheet = visibleSheets.ToDictionary(sheet => sheet.Name,
+                sheet => sheet.PageSetup?.PrintAreas?.ToArray() ?? [], StringComparer.OrdinalIgnoreCase);
             var chartImages = options.RenderExcelCharts
-                ? ExtractChartsByOpenXml(wbStream, origPos, options)
-                : new Dictionary<string, List<byte[]>>(StringComparer.OrdinalIgnoreCase);
+                ? ExtractChartsByOpenXml(wbStream, origPos, options, printAreasBySheet, cancellationToken)
+                : new Dictionary<string, List<WorksheetChart>>(StringComparer.OrdinalIgnoreCase);
 
             bool first = true;
             int sheetIndex = 0;
-            int visibleSheetCount = workbook.Worksheets.Count(s => s.Visibility == XLWorksheetVisibility.Visible);
-            foreach (var ws in workbook.Worksheets)
+            foreach (var ws in visibleSheets)
             {
-                if (ws.Visibility != XLWorksheetVisibility.Visible) continue;
+                cancellationToken.ThrowIfCancellationRequested();
                 sheetIndex++;
                 if (!first) ir.Blocks.Add(IrBlock.NewPage());
                 first = false;
@@ -86,11 +93,6 @@ internal static class ExcelReader
                 if (sec != null)
                 {
                     // 打印标题行/列（Print_Titles）
-                    try
-                    {
-                        var pt = ws.PageSetup?.PrintAreas;
-                    }
-                    catch { }
                     try
                     {
                         var rng = ws.PageSetup?.FirstRowToRepeatAtTop;
@@ -127,7 +129,7 @@ internal static class ExcelReader
                 }
 
                 // 仅在存在多个可见工作表时插入工作表名作为标题；单 sheet 时与 Excel 原始输出一致，不额外加标题。
-                if (visibleSheetCount > 1)
+                if (visibleSheets.Length > 1)
                 {
                     ir.Blocks.Add(IrBlock.Of(new IrParagraph
                     {
@@ -139,85 +141,116 @@ internal static class ExcelReader
                 }
 
                 var used = ws.RangeUsed();
-                if (used != null)
+                var printAreas = printAreasBySheet[ws.Name];
+                var formats = options.EnableExcelConditionalFormat ? ReadConditionalFormats(ws) : [];
+                IEnumerable<IXLRange?> areas = printAreas.Length == 0 ? [null] : printAreas;
+                var hasPrintedArea = false;
+                foreach (var area in areas)
                 {
-                    var firstAddr = used.RangeAddress.FirstAddress;
-                    var lastAddr = used.RangeAddress.LastAddress;
+                    var areaStart = ir.Blocks.Count;
+                    AppendTable(used, area);
+
+                    foreach (var pic in ws.Pictures)
+                    {
+                        try
+                        {
+                            if (area != null && (pic.TopLeftCell is not { } anchor || !RangeContains(area, anchor)))
+                                continue;
+                            using var ms = new MemoryStream();
+                            pic.ImageStream.Position = 0;
+                            pic.ImageStream.CopyTo(ms);
+                            ir.Blocks.Add(IrBlock.Of(new IrImage
+                            {
+                                Data = ms.ToArray(),
+                                Format = pic.Format.ToString().ToLowerInvariant(),
+                            }));
+                        }
+                        catch (Exception ex) { log?.LogDebug(ex, "Failed to extract embedded picture in worksheet '{Sheet}'.", ws.Name); }
+                    }
+
+                    if (chartImages.TryGetValue(ws.Name, out var charts))
+                    {
+                        foreach (var chart in charts)
+                        {
+                            if (IsChartInArea(chart.Anchor, area))
+                                ir.Blocks.Add(IrBlock.Of(new IrImage { Data = chart.Data, Format = "png" }));
+                        }
+                    }
+
+                    if (ir.Blocks.Count == areaStart) continue;
+                    if (hasPrintedArea) ir.Blocks.Insert(areaStart, IrBlock.NewPage());
+                    hasPrintedArea = true;
+                }
+
+                void AppendTable(IXLRange? usedRange, IXLRange? printArea)
+                {
+                    if (usedRange == null) return;
+                    var firstAddr = usedRange.RangeAddress.FirstAddress;
+                    var lastAddr = usedRange.RangeAddress.LastAddress;
                     int fromRow = firstAddr.RowNumber;
                     int toRow = lastAddr.RowNumber;
                     int fromCol = firstAddr.ColumnNumber;
                     int toCol = lastAddr.ColumnNumber;
 
-                    // 打印区域（Print_Area）：若设置了打印区域，则将输出范围裁剪到打印区域与 used 的交集。
-                    // 多个不连续的打印区域取其外接矩形作为简化处理。
-                    try
+                    if (printArea != null)
                     {
-                        var printAreas = ws.PageSetup?.PrintAreas;
-                        if (printAreas != null)
-                        {
-                            int paFromRow = int.MaxValue, paFromCol = int.MaxValue;
-                            int paToRow = int.MinValue, paToCol = int.MinValue;
-                            bool hasPa = false;
-                            foreach (var pa in printAreas)
-                            {
-                                var fa = pa.RangeAddress.FirstAddress;
-                                var la = pa.RangeAddress.LastAddress;
-                                if (fa.RowNumber < paFromRow) paFromRow = fa.RowNumber;
-                                if (fa.ColumnNumber < paFromCol) paFromCol = fa.ColumnNumber;
-                                if (la.RowNumber > paToRow) paToRow = la.RowNumber;
-                                if (la.ColumnNumber > paToCol) paToCol = la.ColumnNumber;
-                                hasPa = true;
-                            }
-                            if (hasPa)
-                            {
-                                fromRow = Math.Max(fromRow, paFromRow);
-                                fromCol = Math.Max(fromCol, paFromCol);
-                                toRow = Math.Min(toRow, paToRow);
-                                toCol = Math.Min(toCol, paToCol);
-                            }
-                        }
+                        var areaFirst = printArea.RangeAddress.FirstAddress;
+                        var areaLast = printArea.RangeAddress.LastAddress;
+                        fromRow = Math.Max(fromRow, areaFirst.RowNumber);
+                        fromCol = Math.Max(fromCol, areaFirst.ColumnNumber);
+                        toRow = Math.Min(toRow, areaLast.RowNumber);
+                        toCol = Math.Min(toCol, areaLast.ColumnNumber);
                     }
-                    catch (Exception ex) { log?.LogDebug(ex, "Apply PrintAreas failed for sheet '{Sheet}'.", ws.Name); }
 
-                    if (fromRow > toRow || fromCol > toCol) continue;
+                    if (fromRow > toRow || fromCol > toCol) return;
 
                     var table = new IrTable();
-                    // 表头重复改在 used 区扫描完毕后由 PrintTitleRows 同步逻辑统一处理。
+                    var titleRows = options.RepeatExcelPrintTitles ? sec?.PrintTitleRows : null;
+                    var titleColumns = options.RepeatExcelPrintTitles ? sec?.PrintTitleCols : null;
+                    var visibleRows = GetPrintedIndices(fromRow, toRow, firstAddr.RowNumber, lastAddr.RowNumber,
+                        titleRows, row => options.SkipHiddenExcelRowsAndColumns && ws.Row(row).IsHidden);
+                    var visibleCols = GetPrintedIndices(fromCol, toCol, firstAddr.ColumnNumber, lastAddr.ColumnNumber,
+                        titleColumns, col => options.SkipHiddenExcelRowsAndColumns && ws.Column(col).IsHidden);
+                    if (visibleRows.Count == 0 || visibleCols.Count == 0) return;
 
                     // 列宽精度：Excel 列宽单位 = 默认字体下 '0' 字符在 96DPI 下的像素宽度。
                     // 公式：pixels = Truncate(((256*width + Truncate(128/MDW))/256) * MDW)
                     // 然后 px -> pt：pt = px * 72 / 96。
                     double mdw = MeasureMaxDigitWidthPx(workbook);
-                    var visibleCols = new List<int>();
-                    for (int c = fromCol; c <= toCol; c++)
+                    foreach (int c in visibleCols)
                     {
-                        if (options.SkipHiddenExcelRowsAndColumns && ws.Column(c).IsHidden) continue;
-                        visibleCols.Add(c);
                         var w = ws.Column(c).Width;
                         if (w <= 0) w = workbook.ColumnWidth;
                         double px = Math.Truncate(((256 * w + Math.Truncate(128.0 / mdw)) / 256.0) * mdw);
                         table.ColumnWidthsPt.Add(px * 72.0 / 96.0);
                     }
 
-                    var anchors = new Dictionary<(int r, int c), (int rs, int cs)>();
-                    var suppressed = new HashSet<(int r, int c)>();
-                    var visibleRows = new List<int>();
+                    var anchors = new Dictionary<(int Row, int Column), (int RowSpan, int ColSpan, int SourceRow, int SourceCol)>();
+                    var suppressed = new HashSet<(int Row, int Column)>();
                     foreach (var range in ws.MergedRanges)
                     {
-                        var fr = range.RangeAddress.FirstAddress.RowNumber;
-                        var fc = range.RangeAddress.FirstAddress.ColumnNumber;
-                        var lr = range.RangeAddress.LastAddress.RowNumber;
-                        var lc = range.RangeAddress.LastAddress.ColumnNumber;
-                        anchors[(fr, fc)] = (lr - fr + 1, lc - fc + 1);
-                        for (int rr = fr; rr <= lr; rr++)
-                            for (int cc = fc; cc <= lc; cc++)
-                                if (rr != fr || cc != fc) suppressed.Add((rr, cc));
+                        var firstCell = range.RangeAddress.FirstAddress;
+                        var lastCell = range.RangeAddress.LastAddress;
+                        var (rowStart, rowEnd) = GetVisibleSlice(visibleRows, firstCell.RowNumber, lastCell.RowNumber);
+                        var (colStart, colEnd) = GetVisibleSlice(visibleCols, firstCell.ColumnNumber, lastCell.ColumnNumber);
+                        if (rowStart == rowEnd || colStart == colEnd) continue;
+
+                        var anchor = (Row: visibleRows[rowStart], Column: visibleCols[colStart]);
+                        // A merged value can come from a hidden anchor in the body or an explicit title band.
+                        var sourceInArea = printArea == null ||
+                            (InInterval(firstCell.RowNumber, fromRow, toRow) || InTitle(firstCell.RowNumber, titleRows)) &&
+                            (InInterval(firstCell.ColumnNumber, fromCol, toCol) || InTitle(firstCell.ColumnNumber, titleColumns));
+                        anchors[anchor] = (rowEnd - rowStart, colEnd - colStart,
+                            sourceInArea ? firstCell.RowNumber : anchor.Row,
+                            sourceInArea ? firstCell.ColumnNumber : anchor.Column);
+                        for (int rr = rowStart; rr < rowEnd; rr++)
+                            for (int cc = colStart; cc < colEnd; cc++)
+                                if (rr != rowStart || cc != colStart) suppressed.Add((visibleRows[rr], visibleCols[cc]));
                     }
 
-                    for (int r = fromRow; r <= toRow; r++)
+                    foreach (var r in visibleRows)
                     {
-                        if (options.SkipHiddenExcelRowsAndColumns && ws.Row(r).IsHidden) continue;
-                        visibleRows.Add(r);
+                        cancellationToken.ThrowIfCancellationRequested();
                         var row = new IrRow();
                         var rh = ws.Row(r).Height;
                         if (rh <= 0) rh = workbook.RowHeight;
@@ -225,15 +258,20 @@ internal static class ExcelReader
 
                         foreach (var c in visibleCols)
                         {
-                            var xc = ws.Cell(r, c);
-                            var formatted = xc.GetFormattedString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
-                            var cell = new IrCell { Text = formatted };
-                            if (options.EnableExcelNumberFormat) cell.FormattedText = formatted;
-                            if (suppressed.Contains((r, c))) cell.Suppressed = true;
-                            if (anchors.TryGetValue((r, c), out var span))
+                            if (suppressed.Contains((r, c)))
                             {
-                                cell.RowSpan = span.rs;
-                                cell.ColSpan = span.cs;
+                                row.Cells.Add(new IrCell { Suppressed = true });
+                                continue;
+                            }
+                            var merged = anchors.TryGetValue((r, c), out var span);
+                            var xc = merged ? ws.Cell(span.SourceRow, span.SourceCol) : ws.Cell(r, c);
+                            var culture = System.Globalization.CultureInfo.InvariantCulture;
+                            var displayText = options.EnableExcelNumberFormat ? xc.GetFormattedString(culture) : xc.Value.ToString(culture);
+                            var cell = new IrCell { Text = displayText, FormattedText = options.EnableExcelNumberFormat ? displayText : null };
+                            if (merged)
+                            {
+                                cell.RowSpan = span.RowSpan;
+                                cell.ColSpan = span.ColSpan;
                             }
 
                             var st = xc.Style;
@@ -257,7 +295,7 @@ internal static class ExcelReader
                                 ShrinkToFit = st.Alignment.ShrinkToFit,
                                 TextRotation = st.Alignment.TextRotation,
                             };
-                            ApplyConditionalFormats(ws, xc, cell.Style);
+                            ApplyConditionalFormats(formats, xc, cell.Style);
 
                             // 富文本：单元格内多个 Run 具有不同字体/字号/颜色/粗体等。
                             // 优先于多行拆分，因为 IXLRichString 自身可能包含 \n。
@@ -295,9 +333,9 @@ internal static class ExcelReader
 
                             // 多行文本（Alt+Enter 产生的 \n 或 \r\n）：拆分到 Paragraphs，使 PdfRenderer 走多行分支
                             // 自然换行；Excel 中含 \n 的文本默认就是按行显示的（即使未显式开启 WrapText）。
-                            if (!richHandled && !string.IsNullOrEmpty(formatted) && (formatted.IndexOf('\n') >= 0 || formatted.IndexOf('\r') >= 0))
+                            if (!richHandled && !string.IsNullOrEmpty(displayText) && (displayText.IndexOf('\n') >= 0 || displayText.IndexOf('\r') >= 0))
                             {
-                                var lines = formatted.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+                                var lines = displayText.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
                                 if (lines.Length > 1)
                                 {
                                     foreach (var line in lines)
@@ -340,42 +378,27 @@ internal static class ExcelReader
                         table.Rows.Add(row);
                     }
 
-                    // 把节级 PrintTitles / 分页符 / 网格线同步到表（按可见行/列索引转换）。
+                    var rowOrder = GetTitleOrder(visibleRows, titleRows, out int rowTitleCount);
+                    var colOrder = GetTitleOrder(visibleCols, titleColumns, out int colTitleCount);
+                    if (rowOrder != null || colOrder != null)
+                    {
+                        table = TableLayoutHelper.OrderPrintTitles(table,
+                            rowOrder ?? Enumerable.Range(0, visibleRows.Count).ToArray(),
+                            colOrder ?? Enumerable.Range(0, visibleCols.Count).ToArray(), rowTitleCount);
+                        if (rowOrder != null) visibleRows = rowOrder.Select(index => visibleRows[index]).ToList();
+                        if (colOrder != null) visibleCols = colOrder.Select(index => visibleCols[index]).ToList();
+                    }
+                    table.HeaderRowCount = rowTitleCount;
+                    table.PrintTitleRowCount = rowTitleCount;
+                    table.PrintTitleColCount = colTitleCount;
+
                     if (sec != null)
                     {
-                        if (sec.PrintTitleRows is { } ptr2)
-                        {
-                            int firstVisibleIdx = visibleRows.FindIndex(rn => rn >= ptr2.FromRow);
-                            int lastVisibleIdx = visibleRows.FindLastIndex(rn => rn <= ptr2.ToRow);
-                            if (firstVisibleIdx == 0 && lastVisibleIdx >= 0)
-                            {
-                                int count = lastVisibleIdx - firstVisibleIdx + 1;
-                                table.PrintTitleRowCount = count;
-                                if (options.RepeatExcelPrintTitles && table.HeaderRowCount == 0)
-                                    table.HeaderRowCount = count;
-                            }
-                        }
-                        if (sec.PrintTitleCols is { } ptc2)
-                        {
-                            int firstVisibleColIdx = visibleCols.FindIndex(cn => cn >= ptc2.FromCol);
-                            int lastVisibleColIdx = visibleCols.FindLastIndex(cn => cn <= ptc2.ToCol);
-                            if (firstVisibleColIdx == 0 && lastVisibleColIdx >= 0)
-                                table.PrintTitleColCount = lastVisibleColIdx - firstVisibleColIdx + 1;
-                        }
                         if (sec.PrintGridlines == true) table.PrintGridlines = true;
-
-                        foreach (var rn in sec.HorizontalPageBreaks)
-                        {
-                            int idx = visibleRows.FindIndex(v => v == rn + 1);
-                            if (idx < 0) idx = visibleRows.FindIndex(v => v > rn);
-                            if (idx > 0) table.HorizontalPageBreakRowIndices.Add(idx);
-                        }
-                        foreach (var cn in sec.VerticalPageBreaks)
-                        {
-                            int idx = visibleCols.FindIndex(v => v == cn + 1);
-                            if (idx < 0) idx = visibleCols.FindIndex(v => v > cn);
-                            if (idx > 0) table.VerticalPageBreakColIndices.Add(idx);
-                        }
+                        AddPageBreaks(sec.HorizontalPageBreaks, visibleRows, rowTitleCount, fromRow, toRow,
+                            table.HorizontalPageBreakRowIndices);
+                        AddPageBreaks(sec.VerticalPageBreaks, visibleCols, colTitleCount, fromCol, toCol,
+                            table.VerticalPageBreakColIndices);
                     }
 
                     ir.Blocks.Add(IrBlock.Of(table));
@@ -386,27 +409,6 @@ internal static class ExcelReader
                     }
                 }
 
-                foreach (var pic in ws.Pictures)
-                {
-                    try
-                    {
-                        using var ms = new MemoryStream();
-                        pic.ImageStream.Position = 0;
-                        pic.ImageStream.CopyTo(ms);
-                        ir.Blocks.Add(IrBlock.Of(new IrImage
-                        {
-                            Data = ms.ToArray(),
-                            Format = pic.Format.ToString().ToLowerInvariant(),
-                        }));
-                    }
-                    catch (Exception ex) { log?.LogDebug(ex, "Failed to extract embedded picture in worksheet '{Sheet}'.", ws.Name); }
-                }
-
-                if (chartImages.TryGetValue(ws.Name, out var imgs))
-                {
-                    foreach (var png in imgs)
-                        ir.Blocks.Add(IrBlock.Of(new IrImage { Data = png, Format = "png" }));
-                }
             }
         }
         finally
@@ -415,6 +417,55 @@ internal static class ExcelReader
         }
 
         return ir;
+    }
+
+    private static List<int> GetPrintedIndices(int from, int to, int usedFirst, int usedLast,
+        (int From, int To)? titles, Func<int, bool> isHidden)
+    {
+        var indices = new List<int>();
+        for (int index = from; index <= to; index++)
+            if (!isHidden(index)) indices.Add(index);
+        if (indices.Count == 0 || titles is not { } repeat) return indices;
+
+        for (int index = Math.Max(usedFirst, repeat.From); index <= Math.Min(usedLast, repeat.To); index++)
+            if (!InInterval(index, from, to) && !isHidden(index)) indices.Add(index);
+        indices.Sort();
+        return indices;
+    }
+
+    private static bool InInterval(int index, int from, int to) => index >= from && index <= to;
+
+    private static bool InTitle(int index, (int From, int To)? titles)
+        => titles is { } range && InInterval(index, range.From, range.To);
+
+    private static int[]? GetTitleOrder(List<int> visible, (int From, int To)? titles, out int count)
+    {
+        count = 0;
+        if (titles is not { } range) return null;
+        var (start, end) = GetVisibleSlice(visible, range.From, range.To);
+        count = end - start;
+        if (count == 0 || start == 0) return null;
+        return Enumerable.Range(start, count).Concat(Enumerable.Range(0, start))
+            .Concat(Enumerable.Range(end, visible.Count - end)).ToArray();
+    }
+
+    private static void AddPageBreaks(IReadOnlyList<int> breaks, List<int> visible, int titleCount, int from, int to,
+        List<int> destination)
+    {
+        foreach (int position in breaks)
+        {
+            int next = visible.FindIndex(titleCount, cell => cell > position);
+            if (next > titleCount || next == titleCount && next > 0 &&
+                visible.Take(titleCount).Any(cell => InInterval(cell, from, Math.Min(to, position))))
+                destination.Add(next);
+        }
+    }
+
+    private static (int Start, int End) GetVisibleSlice(List<int> indices, int first, int last)
+    {
+        var start = indices.BinarySearch(first);
+        var end = indices.BinarySearch(last);
+        return (start >= 0 ? start : ~start, end >= 0 ? end + 1 : ~end);
     }
 
     private static bool NeedsFormulaRecalc(XLWorkbook wb)
@@ -440,38 +491,50 @@ internal static class ExcelReader
     /// CellIs（数值/字符串比较）、ColorScale（双色/三色渐变）。
     /// 不支持的规则类型静默跳过，不影响导出。
     /// </summary>
-    private static void ApplyConditionalFormats(IXLWorksheet ws, IXLCell cell, IrCellStyle style)
+    private static List<ConditionalFormatRule> ReadConditionalFormats(IXLWorksheet sheet)
     {
-        IEnumerable<IXLConditionalFormat>? formats;
-        try { formats = ws.ConditionalFormats; }
-        catch { return; }
-        if (formats == null) return;
-
-        foreach (var cf in formats)
+        var rules = new List<ConditionalFormatRule>();
+        foreach (var format in sheet.ConditionalFormats)
         {
             try
             {
-                if (!RangeContains(cf.Range, cell)) continue;
-                ApplyConditionalFormatRule(cf, cell, style);
+                var ranges = format.Ranges.ToArray();
+                if (ranges.Length > 0) rules.Add(new ConditionalFormatRule(format, ranges));
+            }
+            catch { /* 单条规则失败不阻断 */ }
+        }
+        return rules;
+    }
+
+    private static void ApplyConditionalFormats(List<ConditionalFormatRule> rules, IXLCell cell, IrCellStyle style)
+    {
+        foreach (var rule in rules)
+        {
+            try
+            {
+                if (!rule.Contains(cell)) continue;
+                ApplyConditionalFormatRule(rule, cell.CachedValue, style);
             }
             catch { /* 单条规则失败不阻断 */ }
         }
     }
 
     private static bool RangeContains(IXLRange range, IXLCell cell)
+        => RangeContains(range, cell.Address.RowNumber, cell.Address.ColumnNumber);
+
+    private static bool RangeContains(IXLRange range, int row, int column)
     {
         if (range == null) return false;
         var f = range.RangeAddress.FirstAddress;
         var l = range.RangeAddress.LastAddress;
-        var r = cell.Address.RowNumber;
-        var c = cell.Address.ColumnNumber;
-        return r >= f.RowNumber && r <= l.RowNumber && c >= f.ColumnNumber && c <= l.ColumnNumber;
+        return row >= f.RowNumber && row <= l.RowNumber &&
+               column >= f.ColumnNumber && column <= l.ColumnNumber;
     }
 
-    private static void ApplyConditionalFormatRule(IXLConditionalFormat cf, IXLCell cell, IrCellStyle style)
+    private static void ApplyConditionalFormatRule(ConditionalFormatRule rule, XLCellValue v, IrCellStyle style)
     {
+        var cf = rule.Format;
         var type = cf.ConditionalFormatType;
-        var v = cell.CachedValue;
         bool match = false;
 
         switch (type)
@@ -496,13 +559,13 @@ internal static class ExcelReader
                     match = v.GetText().Contains(tv.Value ?? string.Empty, StringComparison.OrdinalIgnoreCase);
                 break;
             case XLConditionalFormatType.ColorScale:
-                ApplyColorScale(cf, cell, style);
+                ApplyColorScale(rule, v, style);
                 return;
             case XLConditionalFormatType.DataBar:
-                ApplyDataBar(cf, cell, style);
+                ApplyDataBar(rule, v, style);
                 return;
             case XLConditionalFormatType.IconSet:
-                ApplyIconSet(cf, cell, style);
+                ApplyIconSet(rule, v, style);
                 return;
             default:
                 return;
@@ -569,50 +632,71 @@ internal static class ExcelReader
     private static string? TryText(IXLConditionalFormat cf, int key)
         => cf.Values.TryGetValue(key, out var fv) ? fv?.Value : null;
 
-    private static void ApplyColorScale(IXLConditionalFormat cf, IXLCell cell, IrCellStyle style)
+    private sealed class ConditionalFormatRule(IXLConditionalFormat format, IXLRange[] ranges)
     {
-        var v = cell.CachedValue;
-        if (!v.IsNumber) return;
-        double n = v.GetNumber();
+        private (double Min, double Max)? _bounds;
+        private List<(double Position, uint Color)>? _colorStops;
 
-        // 收集色阶上的关键节点的数值与颜色
-        var stops = new List<(double pos, uint color)>();
+        public IXLConditionalFormat Format { get; } = format;
+        public List<(double Position, uint Color)> ColorStops => _colorStops ??= ReadColorStops();
 
-        // 用范围内有效数据生成最小/最大
-        var range = cf.Range;
-        double rMin = double.PositiveInfinity, rMax = double.NegativeInfinity;
-        foreach (var c in range.CellsUsed())
+        public bool Contains(IXLCell cell)
         {
-            var cv = c.CachedValue;
-            if (!cv.IsNumber) continue;
-            var d = cv.GetNumber();
-            if (d < rMin) rMin = d;
-            if (d > rMax) rMax = d;
+            foreach (var range in ranges)
+                if (RangeContains(range, cell)) return true;
+            return false;
         }
-        if (double.IsInfinity(rMin) || rMin == rMax) return;
 
-        // 简化：取规则颜色 1..3
-        for (int i = 1; i <= 3; i++)
+        public bool TryGetPosition(XLCellValue value, out double position)
         {
-            if (!cf.Colors.TryGetValue(i, out var col)) continue;
-            var hex = ColorToHex(col);
-            if (string.IsNullOrEmpty(hex)) continue;
-            uint argb = HexToArgb(hex);
-            double pos = (i - 1) / (double)Math.Max(1, cf.Colors.Count - 1);
-            stops.Add((pos, argb));
+            position = 0;
+            if (!value.IsNumber) return false;
+            var (min, max) = _bounds ??= ReadBounds();
+            if (max <= min) return false;
+            position = Math.Clamp((value.GetNumber() - min) / (max - min), 0, 1);
+            return true;
         }
-        if (stops.Count < 2) return;
 
-        double t = (n - rMin) / (rMax - rMin);
-        t = Math.Clamp(t, 0, 1);
-        // 找两个相邻 stop 进行线性插值
+        private (double Min, double Max) ReadBounds()
+        {
+            double min = double.PositiveInfinity, max = double.NegativeInfinity;
+            foreach (var range in ranges)
+            {
+                foreach (var cell in range.CellsUsed())
+                {
+                    var value = cell.CachedValue;
+                    if (!value.IsNumber) continue;
+                    var number = value.GetNumber();
+                    min = Math.Min(min, number);
+                    max = Math.Max(max, number);
+                }
+            }
+            return (min, max);
+        }
+
+        private List<(double Position, uint Color)> ReadColorStops()
+        {
+            var stops = new List<(double Position, uint Color)>();
+            for (int i = 1; i <= 3; i++)
+            {
+                if (Format.Colors.TryGetValue(i, out var color) && ColorToHex(color) is { } hex)
+                    stops.Add(((i - 1) / (double)Math.Max(1, Format.Colors.Count - 1), HexToArgb(hex)));
+            }
+            return stops;
+        }
+    }
+
+    private static void ApplyColorScale(ConditionalFormatRule rule, XLCellValue value, IrCellStyle style)
+    {
+        if (!rule.TryGetPosition(value, out var position)) return;
+        var stops = rule.ColorStops;
         for (int i = 0; i < stops.Count - 1; i++)
         {
-            if (t >= stops[i].pos && t <= stops[i + 1].pos)
+            var (start, startColor) = stops[i];
+            var (end, endColor) = stops[i + 1];
+            if (position >= start && position <= end)
             {
-                double seg = stops[i + 1].pos - stops[i].pos;
-                double k = seg <= 0 ? 0 : (t - stops[i].pos) / seg;
-                uint mixed = LerpArgb(stops[i].color, stops[i + 1].color, k);
+                uint mixed = LerpArgb(startColor, endColor, end <= start ? 0 : (position - start) / (end - start));
                 style.BackgroundHex = $"#{(mixed & 0x00FFFFFF):X6}";
                 return;
             }
@@ -620,52 +704,21 @@ internal static class ExcelReader
     }
 
     /// <summary>DataBar 占位渲染：根据值在范围 min..max 的位置，用规则颜色按比例淡化为单元格背景。</summary>
-    private static void ApplyDataBar(IXLConditionalFormat cf, IXLCell cell, IrCellStyle style)
+    private static void ApplyDataBar(ConditionalFormatRule rule, XLCellValue value, IrCellStyle style)
     {
-        if (!cell.CachedValue.IsNumber) return;
-        double v = cell.CachedValue.GetNumber();
-        double min = double.MaxValue, max = double.MinValue;
-        try
-        {
-            foreach (var c in cf.Range.CellsUsed())
-            {
-                if (!c.CachedValue.IsNumber) continue;
-                var n = c.CachedValue.GetNumber();
-                if (n < min) min = n;
-                if (n > max) max = n;
-            }
-        }
-        catch { return; }
-        if (min == double.MaxValue || max <= min) return;
+        if (!rule.TryGetPosition(value, out var t)) return;
 
-        var hex = ColorToHex(cf.Colors?.Count > 0 ? cf.Colors[1] : null) ?? "#638EC6";
+        var hex = ColorToHex(rule.Format.Colors.TryGetValue(1, out var color) ? color : null) ?? "#638EC6";
         uint argb = HexToArgb(hex);
-        double t = Math.Clamp((v - min) / (max - min), 0.0, 1.0);
         // 用白色按 (1-t) 比例稀释；t 越大颜色越深
         uint mixed = LerpArgb(0xFFFFFFFF, argb, t * 0.85);
         style.BackgroundHex = $"#{(mixed & 0x00FFFFFF):X6}";
     }
 
     /// <summary>IconSet 占位渲染：根据值在范围中的分位插入 ▲▶▼ 等占位字符到 FormattedText 前缀。</summary>
-    private static void ApplyIconSet(IXLConditionalFormat cf, IXLCell cell, IrCellStyle style)
+    private static void ApplyIconSet(ConditionalFormatRule rule, XLCellValue value, IrCellStyle style)
     {
-        if (!cell.CachedValue.IsNumber) return;
-        double v = cell.CachedValue.GetNumber();
-        double min = double.MaxValue, max = double.MinValue;
-        try
-        {
-            foreach (var c in cf.Range.CellsUsed())
-            {
-                if (!c.CachedValue.IsNumber) continue;
-                var n = c.CachedValue.GetNumber();
-                if (n < min) min = n;
-                if (n > max) max = n;
-            }
-        }
-        catch { return; }
-        if (min == double.MaxValue || max <= min) return;
-
-        double t = (v - min) / (max - min);
+        if (!rule.TryGetPosition(value, out var t)) return;
         string icon = t >= 2.0 / 3 ? "▲" : t >= 1.0 / 3 ? "▶" : "▼";
         string color = t >= 2.0 / 3 ? "#2E7D32" : t >= 1.0 / 3 ? "#F9A825" : "#C62828";
         // 通过字体颜色提示；图标作为前缀写入 FontFamily 不合适，这里只调字体颜色 + 在样式上记一个标识。
@@ -690,10 +743,13 @@ internal static class ExcelReader
         return 0xFF000000u | ((uint)r << 16) | ((uint)g << 8) | bl;
     }
 
-    private static Dictionary<string, List<byte[]>> ExtractChartsByOpenXml(
-        Stream stream, long origPos, ConversionOptions options)
+    private sealed record WorksheetChart(byte[] Data, (int Row, int Column)? Anchor);
+
+    private static Dictionary<string, List<WorksheetChart>> ExtractChartsByOpenXml(
+        Stream stream, long origPos, ConversionOptions options, IReadOnlyDictionary<string, IXLRange[]> printAreasBySheet,
+        CancellationToken cancellationToken)
     {
-        var map = new Dictionary<string, List<byte[]>>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, List<WorksheetChart>>(StringComparer.OrdinalIgnoreCase);
         try
         {
             stream.Position = origPos;
@@ -703,22 +759,34 @@ internal static class ExcelReader
 
             foreach (var sheet in wbPart.Workbook.Sheets.Elements<DocumentFormat.OpenXml.Spreadsheet.Sheet>())
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var rid = sheet.Id?.Value;
                 var name = sheet.Name?.Value;
-                if (string.IsNullOrEmpty(rid) || string.IsNullOrEmpty(name)) continue;
+                if (string.IsNullOrEmpty(rid) || string.IsNullOrEmpty(name) ||
+                    !printAreasBySheet.TryGetValue(name, out var areas)) continue;
                 if (wbPart.GetPartById(rid) is not WorksheetPart wsPart) continue;
 
-                var list = new List<byte[]>();
-                if (wsPart.DrawingsPart != null)
+                var list = new List<WorksheetChart>();
+                if (wsPart.DrawingsPart is { } drawing)
                 {
-                    foreach (var dp in wsPart.DrawingsPart.ChartParts)
+                    var anchors = drawing.WorksheetDrawing?.Descendants<ChartReference>().ToLookup(reference => reference.Id?.Value);
+                    foreach (var dp in drawing.ChartParts)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         try
                         {
+                            var placements = anchors?[drawing.GetIdOfPart(dp)].Select(GetChartAnchor).ToArray() ?? [];
+                            if (placements.Length == 0) placements = [null];
+                            if (areas.Length > 0)
+                                placements = placements.Where(anchor => areas.Any(area => IsChartInArea(anchor, area))).ToArray();
+                            if (placements.Length == 0) continue;
+
                             var data = ChartDataExtractor.Extract(dp);
                             if (data == null) continue;
                             var png = ChartRenderer.Render(data, options.ChartRenderDpi, options.ChartFontFamily);
-                            if (png != null && png.Length > 0) list.Add(png);
+                            if (png == null || png.Length == 0) continue;
+                            foreach (var placement in placements)
+                                list.Add(new WorksheetChart(png, placement));
                         }
                         catch { }
                     }
@@ -726,7 +794,7 @@ internal static class ExcelReader
                 if (list.Count > 0) map[name!] = list;
             }
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // 静默：图表抽取失败时跳过，不影响其余内容
         }
@@ -735,6 +803,18 @@ internal static class ExcelReader
             try { stream.Position = origPos; } catch { }
         }
         return map;
+    }
+
+    private static bool IsChartInArea((int Row, int Column)? anchor, IXLRange? area)
+        => area == null || anchor is { } position && RangeContains(area, position.Row, position.Column);
+
+    private static (int Row, int Column)? GetChartAnchor(ChartReference reference)
+    {
+        var marker = reference.Ancestors<Xdr.TwoCellAnchor>().FirstOrDefault()?.FromMarker
+            ?? reference.Ancestors<Xdr.OneCellAnchor>().FirstOrDefault()?.FromMarker;
+        return int.TryParse(marker?.RowId?.Text, out var row) &&
+               int.TryParse(marker?.ColumnId?.Text, out var column)
+            ? (row + 1, column + 1) : null;
     }
 
     private static string? ColorToHex(XLColor? color)
@@ -888,6 +968,7 @@ internal static class ExcelReader
                 Scale = ps.Scale > 0 ? ps.Scale : (int?)null,
                 FitToPagesWide = ps.PagesWide > 0 ? ps.PagesWide : (int?)null,
                 FitToPagesTall = ps.PagesTall > 0 ? ps.PagesTall : (int?)null,
+                PrintDownThenOver = ps.PageOrder == XLPageOrderValues.DownThenOver,
             };
 
             try { sec.CenterHorizontally = ps.CenterHorizontally; } catch { }

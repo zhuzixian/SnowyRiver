@@ -16,14 +16,18 @@ internal static class WordReader
 {
     public static IrDocument Read(Stream source, ConversionOptions options) => Read(source, options, null);
 
-    public static IrDocument Read(Stream source, ConversionOptions options, SnowyRiver.Documents.Converter.Abstractions.ConversionDiagnostics? diagnostics)
+    public static IrDocument Read(Stream source, ConversionOptions options, SnowyRiver.Documents.Converter.Abstractions.ConversionDiagnostics? diagnostics,
+        CancellationToken cancellationToken = default, bool preparedInput = false)
     {
-        using var ms = new MemoryStream();
-        source.CopyTo(ms);
-        ms.Position = 0;
+        using var buffer = preparedInput ? null : new MemoryStream();
+        if (buffer != null)
+        {
+            DocumentConverter.CopyInput(source, buffer, cancellationToken);
+            buffer.Position = 0;
+        }
 
         var ir = new IrDocument();
-        using var doc = WordprocessingDocument.Open(ms, false);
+        using var doc = WordprocessingDocument.Open(buffer ?? source, false);
         var main = doc.MainDocumentPart ?? throw new InvalidDataException("Word 文档缺少 MainDocumentPart。");
         var bodyEl = main.Document?.Body ?? throw new InvalidDataException("Word 文档缺少 Body。");
 
@@ -51,6 +55,7 @@ internal static class WordReader
 
         foreach (var element in bodyEl.ChildElements)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             switch (element)
             {
                 case Paragraph p:
@@ -61,7 +66,7 @@ internal static class WordReader
                         ir.Blocks.Add(IrBlock.Of(BuildSection(inlineSect, main)));
                     break;
                 case Table t:
-                    ir.Blocks.Add(IrBlock.Of(BuildTable(t, main, ctx)));
+                    ir.Blocks.Add(IrBlock.Of(BuildTable(t, cancellationToken)));
                     break;
                 case SectionProperties sp:
                     ir.Blocks.Add(IrBlock.Of(BuildSection(sp, main)));
@@ -1148,9 +1153,8 @@ internal static class WordReader
         return c.Contains("emf") || c.Contains("wmf") || c.Contains("x-emf") || c.Contains("x-wmf") || c.Contains("svg");
     }
 
-    private static IrTable BuildTable(Table t, MainDocumentPart main, WordContext ctx)
+    private static IrTable BuildTable(Table t, CancellationToken cancellationToken)
     {
-        _ = ctx;
         var table = new IrTable();
         var grid = t.Elements<TableGrid>().FirstOrDefault();
         if (grid != null)
@@ -1169,12 +1173,13 @@ internal static class WordReader
         }
 
         var rows = t.Elements<TableRow>().ToList();
-        // 第一遍：构造行/单元格，并记录 vMerge
-        var matrix = new List<List<IrCell>>();
+        // Only explicit vertical merges in the immediately preceding row can continue.
+        var previousMerges = new Dictionary<(int Column, int Span), IrCell>();
         // 记录每行是否声明为表头行（<w:tblHeader/>）
         var rowIsHeader = new List<bool>(rows.Count);
         foreach (var tr in rows)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // 行属性中存在 <w:tblHeader/> 即视为重复表头行；空 Val 默认为 true。
             var trPr = tr.Elements<TableRowProperties>().FirstOrDefault();
             bool isHeader = false;
@@ -1188,7 +1193,12 @@ internal static class WordReader
             }
             rowIsHeader.Add(isHeader);
 
-            var row = new List<IrCell>();
+            var row = new IrRow();
+            var gridColumnCount = table.ColumnWidthsPt.Count;
+            var gridBefore = trPr?.GetFirstChild<GridBefore>()?.Val?.Value ?? 0;
+            if (gridBefore > 0 && gridBefore <= gridColumnCount)
+                for (int i = 0; i < gridBefore; i++) row.Cells.Add(new IrCell { Omitted = true });
+            var currentMerges = new Dictionary<(int Column, int Span), IrCell>();
             foreach (var tc in tr.Elements<TableCell>())
             {
                 var cell = new IrCell();
@@ -1212,43 +1222,30 @@ internal static class WordReader
                     VAlign = ParseVAlign(tcPr?.TableCellVerticalAlignment?.Val?.Value),
                     Borders = ParseTcBorders(tcPr?.TableCellBorders),
                 };
-                cell.Suppressed = vMergeContinue;
-                row.Add(cell);
+                var mergeKey = (row.Cells.Count, cell.ColSpan);
+                if (vMergeContinue && previousMerges.TryGetValue(mergeKey, out var anchor))
+                {
+                    anchor.RowSpan++;
+                    currentMerges.Add(mergeKey, anchor);
+                    cell.Suppressed = true;
+                }
+                else if (vMergeRestart)
+                {
+                    currentMerges.Add(mergeKey, cell);
+                }
+                row.Cells.Add(cell);
 
                 // 占位 ColSpan-1 个被压制单元格
                 for (int i = 1; i < cell.ColSpan; i++)
                 {
-                    row.Add(new IrCell { Suppressed = true });
-                }
-                _ = vMergeRestart;
-            }
-            matrix.Add(row);
-        }
-
-        // 第二遍：处理 vMerge，将 Continue 单元格往上找 Restart 累加 RowSpan
-        for (int c = 0; c < (matrix.Count == 0 ? 0 : matrix[0].Count); c++)
-        {
-            int? anchor = null;
-            for (int r = 0; r < matrix.Count; r++)
-            {
-                if (c >= matrix[r].Count) { anchor = null; continue; }
-                var cell = matrix[r][c];
-                if (cell.Suppressed && anchor.HasValue)
-                {
-                    matrix[anchor.Value][c].RowSpan++;
-                }
-                else if (!cell.Suppressed)
-                {
-                    anchor = r;
+                    row.Cells.Add(new IrCell { Suppressed = true });
                 }
             }
-        }
-
-        foreach (var rowCells in matrix)
-        {
-            var row = new IrRow();
-            row.Cells.AddRange(rowCells);
+            var gridAfter = trPr?.GetFirstChild<GridAfter>()?.Val?.Value ?? 0;
+            if (gridAfter > 0 && gridAfter <= gridColumnCount - row.Cells.Count)
+                for (int i = 0; i < gridAfter; i++) row.Cells.Add(new IrCell { Omitted = true });
             table.Rows.Add(row);
+            previousMerges = currentMerges;
         }
 
         // 计算 HeaderRowCount：从首行起连续标记为 tblHeader 的行数（DOCX 仅这种连续序列具有跨页重复表头语义）。
@@ -1260,7 +1257,6 @@ internal static class WordReader
         }
         if (header > 0) table.HeaderRowCount = header;
 
-        _ = main;
         return table;
     }
 

@@ -1,4 +1,6 @@
 using System.IO;
+using System.IO.Compression;
+using System.Text;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
@@ -67,16 +69,143 @@ public class WordToPdfTests
         Assert.Equal(0, target.Length);
     }
 
-    [Fact]
-    public async Task CancellationDuringOutputIsReportedAfterRendering()
+    [Theory]
+    [InlineData(DocFormat.Pdf)]
+    [InlineData(DocFormat.Xps)]
+    public async Task CancellationDuringStreamCommitStillReturnsACompleteDocument(DocFormat format)
     {
         using var source = BuildSimpleDocx();
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         using var target = new CancelAfterWriteStream(cancellation);
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new DocumentConverter().ConvertWithDiagnosticsAsync(
-            source, DocFormat.Word, target, DocFormat.Pdf, cancellationToken: cancellation.Token));
-        Assert.True(target.Length > 0);
+        await new DocumentConverter().ConvertWithDiagnosticsAsync(
+            source, DocFormat.Word, target, format, cancellationToken: cancellation.Token);
+        Assert.True(cancellation.IsCancellationRequested);
+        if (format == DocFormat.Pdf)
+        {
+            Assert.EndsWith("%%EOF", Encoding.ASCII.GetString(target.ToArray()).TrimEnd());
+        }
+        else
+        {
+            using var xps = new ZipArchive(new MemoryStream(target.ToArray()));
+            Assert.Contains(xps.Entries, entry => entry.Name.EndsWith(".fpage", StringComparison.Ordinal));
+        }
+    }
+
+    [Theory]
+    [InlineData(DocFormat.Pdf)]
+    [InlineData(DocFormat.Xps)]
+    public async Task FinalizingProgressCannotCancelACommittedExport(DocFormat format)
+    {
+        using var source = BuildSimpleDocx();
+        using var target = new MemoryStream();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var progress = new CallbackProgress(value =>
+        {
+            if (value.Stage != ConversionStage.Finalizing) return;
+            cancellation.Cancel();
+            cancellation.Token.ThrowIfCancellationRequested();
+        });
+
+        var result = await new DocumentConverter().ConvertWithDiagnosticsAsync(source, DocFormat.Word, target, format,
+            progress: progress, cancellationToken: cancellation.Token);
+
+        Assert.True(cancellation.IsCancellationRequested);
+        if (format == DocFormat.Pdf)
+            Assert.EndsWith("%%EOF", Encoding.ASCII.GetString(target.ToArray()).TrimEnd());
+        else
+        {
+            target.Position = 0;
+            using var archive = new ZipArchive(target);
+            Assert.Contains(archive.Entries, entry => entry.Name.EndsWith(".fpage", StringComparison.Ordinal));
+        }
+        Assert.Contains(result.Diagnostics.Entries, entry => entry.Code == DiagCodes.COMPLETION_PROGRESS_FAIL);
+    }
+
+    [Theory]
+    [InlineData(DocFormat.Word, false)]
+    [InlineData(DocFormat.Excel, true)]
+    [InlineData(DocFormat.PowerPoint, false)]
+    public async Task AsyncConversionCancelsAPendingInputRead(DocFormat format, bool seekable)
+    {
+        using var source = new AsyncOnlySource(seekable);
+        using var target = new MemoryStream();
+        target.WriteByte(42);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var options = new ConversionOptions { EnableSystemFontScan = false };
+
+        var conversion = new DocumentConverter().ConvertAsync(source, format, target, DocFormat.Pdf, options, cancellation.Token);
+        if (await Task.WhenAny(source.Reading, conversion).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken) == conversion)
+            await conversion;
+        Assert.False(conversion.IsCompleted);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            conversion.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Equal(new byte[] { 42 }, target.ToArray());
+    }
+
+    [Fact]
+    public async Task UnsupportedSourceFormatDoesNotStartAnAsyncRead()
+    {
+        using var source = new AsyncOnlySource(seekable: false);
+        using var target = new MemoryStream();
+        var cancellation = TestContext.Current.CancellationToken;
+        var options = new ConversionOptions { EnableSystemFontScan = false };
+
+        await Assert.ThrowsAsync<NotSupportedException>(() => new DocumentConverter().ConvertAsync(
+            source, DocFormat.Pdf, target, DocFormat.Xps, options, cancellation).WaitAsync(TimeSpan.FromSeconds(5), cancellation));
+        Assert.False(source.Reading.IsCompleted);
+    }
+
+    private sealed class AsyncOnlySource(bool seekable) : Stream
+    {
+        private readonly TaskCompletionSource _reading = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Reading => _reading.Task;
+        public override bool CanRead => true;
+        public override bool CanSeek => seekable;
+        public override bool CanWrite => false;
+        public override long Length => seekable ? 100 : throw new NotSupportedException();
+        public override long Position { get => seekable ? 0 : throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new InvalidOperationException("Sync read used.");
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            _reading.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return 0;
+        }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public void CancellationDuringSourceCopyPreservesTheTargetStream()
+    {
+        using var docx = BuildSimpleDocx();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var source = new CancelAfterReadStream(docx.ToArray(), cancellation);
+        using var target = new MemoryStream();
+        target.WriteByte(42);
+
+        Assert.ThrowsAny<OperationCanceledException>(() => new DocumentConverter().Convert(
+            source, DocFormat.Word, target, DocFormat.Pdf, new ConversionOptions { EnableSystemFontScan = false }, cancellation.Token));
+
+        Assert.Equal(1, source.Reads);
+        Assert.Equal(new byte[] { 42 }, target.ToArray());
+    }
+
+    private sealed class CancelAfterReadStream(byte[] bytes, CancellationTokenSource cancellation) : MemoryStream(bytes)
+    {
+        public int Reads { get; private set; }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            Reads++;
+            int read = base.Read(buffer, offset, count);
+            cancellation.Cancel();
+            return read;
+        }
     }
 
     private sealed class CancelAfterWriteStream(CancellationTokenSource cancellation) : MemoryStream

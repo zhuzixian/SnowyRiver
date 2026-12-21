@@ -21,8 +21,8 @@ public interface IDocumentConverter
         DocFormat targetFormat,
         ConversionOptions? options = null);
 
-    /// <summary>同步转换，支持 <paramref name="cancellationToken"/> 协作取消（在阶段切换处检查）。</summary>
-    /// <remarks>渲染开始后取消时，调用方应丢弃已经写入目标流的输出。</remarks>
+    /// <summary>同步转换，支持 <paramref name="cancellationToken"/> 协作取消。</summary>
+    /// <remarks>在写入目标流前检查取消。开始写入后完成整个输出。</remarks>
     void Convert(
         Stream source,
         DocFormat sourceFormat,
@@ -36,8 +36,8 @@ public interface IDocumentConverter
     /// </summary>
     void Convert(string sourcePath, string targetPath, ConversionOptions? options = null);
 
-    /// <summary>异步执行转换；后台线程执行，并在阶段间检查 <paramref name="cancellationToken"/>。</summary>
-    /// <remarks>渲染开始后取消时，调用方应丢弃已经写入目标流的输出。</remarks>
+    /// <summary>在后台线程执行转换，支持 <paramref name="cancellationToken"/> 协作取消。</summary>
+    /// <remarks>在写入目标流前检查取消。开始写入后完成整个输出。</remarks>
     Task ConvertAsync(
         Stream source,
         DocFormat sourceFormat,
@@ -54,7 +54,7 @@ public interface IDocumentConverter
         CancellationToken cancellationToken = default);
 
     /// <summary>异步执行转换并返回详细诊断结果；可上报进度。</summary>
-    /// <remarks>渲染开始后取消时，调用方应丢弃已经写入目标流的输出。</remarks>
+    /// <remarks>在写入目标流前检查取消。开始写入后完成整个输出。</remarks>
     Task<ConversionResult> ConvertWithDiagnosticsAsync(
         Stream source,
         DocFormat sourceFormat,

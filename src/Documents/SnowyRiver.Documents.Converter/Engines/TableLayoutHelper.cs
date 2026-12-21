@@ -7,6 +7,16 @@ namespace SnowyRiver.Documents.Converter.Engines;
 /// </summary>
 internal static class TableLayoutHelper
 {
+    public static int GetRepeatableHeaderCount(IrTable table)
+    {
+        int boundary = Math.Clamp(table.HeaderRowCount, 0, table.Rows.Count);
+        // PDF headers and bodies use separate grids. Keep every crossing merge in the body grid.
+        for (int row = boundary - 1; row >= 0; row--)
+            if (table.Rows[row].Cells.Any(cell => !cell.Suppressed && cell.RowSpan > boundary - row))
+                boundary = row;
+        return boundary;
+    }
+
     /// <summary>把分页索引列表转成 [start, end) 半开区间序列。</summary>
     public static List<(int start, int end)> SliceRanges(IEnumerable<int> breaks, int total)
     {
@@ -22,41 +32,152 @@ internal static class TableLayoutHelper
         return slices;
     }
 
+    public static IEnumerable<(int RowStart, int RowEnd, int ColStart, int ColEnd)> EnumeratePageSlices(
+        IrTable table, bool downThenOver)
+    {
+        var rows = SliceRanges(table.HorizontalPageBreakRowIndices, table.Rows.Count);
+        var columns = SliceRanges(table.VerticalPageBreakColIndices, table.ColumnCount);
+        for (int page = 0; page < rows.Count * columns.Count; page++)
+        {
+            int row = downThenOver ? page % rows.Count : page / columns.Count;
+            int col = downThenOver ? page / rows.Count : page % columns.Count;
+            yield return (rows[row].start, rows[row].end, columns[col].start, columns[col].end);
+        }
+    }
+
     /// <summary>从原表中切出 [rowStart,rowEnd)×[colStart,colEnd)，并在切片头部重复 PrintTitle 行/列。</summary>
     public static IrTable SliceTable(IrTable src, int rowStart, int rowEnd, int colStart, int colEnd, int titleRows, int titleCols)
+        => new TableSlicer(src).Slice(rowStart, rowEnd, colStart, colEnd, titleRows, titleCols);
+
+    internal sealed class TableSlicer(IrTable source)
+    {
+        private readonly List<MergeAnchor> _anchors = IndexMerges(source);
+        private readonly int _columnCount = source.ColumnCount;
+
+        public IrTable Slice(int rowStart, int rowEnd, int colStart, int colEnd, int titleRows, int titleCols)
+        {
+            var rows = SelectIndices(rowStart, rowEnd, titleRows, source.Rows.Count);
+            var columns = SelectIndices(colStart, colEnd, titleCols, _columnCount);
+            return ProjectTable(source, rows, columns, LowerBound(rows, Math.Max(source.HeaderRowCount, titleRows)),
+                _anchors, reorderTitles: false);
+        }
+    }
+
+    public static IrTable OrderPrintTitles(IrTable src, int[] rows, int[] columns, int headerRows)
+        => ProjectTable(src, rows, columns, headerRows, IndexMerges(src), reorderTitles: true);
+
+    private readonly record struct MergeAnchor(int Row, int Column, IrCell Cell);
+
+    private static List<MergeAnchor> IndexMerges(IrTable table)
+    {
+        var anchors = new List<MergeAnchor>();
+        for (int row = 0; row < table.Rows.Count; row++)
+        {
+            var cells = table.Rows[row].Cells;
+            for (int column = 0; column < cells.Count; column++)
+            {
+                var cell = cells[column];
+                if (!cell.Suppressed && (cell.RowSpan > 1 || cell.ColSpan > 1))
+                    anchors.Add(new MergeAnchor(row, column, cell));
+            }
+        }
+        return anchors;
+    }
+
+    private static IrTable ProjectTable(IrTable src, int[] rows, int[] columns, int headerRows,
+        List<MergeAnchor> anchors, bool reorderTitles)
     {
         var dst = new IrTable
         {
-            HeaderRowCount = src.HeaderRowCount,
+            HeaderRowCount = headerRows,
             PrintGridlines = src.PrintGridlines,
         };
+        dst.ColumnWidthsPt.Capacity = columns.Length;
+        dst.Rows.Capacity = rows.Length;
 
-        for (int i = 0; i < titleCols && i < src.ColumnWidthsPt.Count; i++)
-            dst.ColumnWidthsPt.Add(src.ColumnWidthsPt[i]);
-        int colSliceStart = Math.Max(colStart, titleCols);
-        for (int i = colSliceStart; i < colEnd && i < src.ColumnWidthsPt.Count; i++)
-            dst.ColumnWidthsPt.Add(src.ColumnWidthsPt[i]);
+        foreach (var column in columns)
+            dst.ColumnWidthsPt.Add(column < src.ColumnWidthsPt.Count ? src.ColumnWidthsPt[column] : null);
 
-        IEnumerable<int> rowIndices = (rowStart > 0 && titleRows > 0)
-            ? Enumerable.Range(0, titleRows).Concat(Enumerable.Range(rowStart, rowEnd - rowStart))
-            : Enumerable.Range(rowStart, rowEnd - rowStart);
-
-        foreach (var ri in rowIndices)
+        foreach (var index in rows)
         {
-            if (ri < 0 || ri >= src.Rows.Count) continue;
-            var srcRow = src.Rows[ri];
-            var newRow = new IrRow { HeightPt = srcRow.HeightPt };
-            for (int ci = 0; ci < titleCols && ci < srcRow.Cells.Count; ci++)
-                newRow.Cells.Add(srcRow.Cells[ci]);
-            for (int ci = colSliceStart; ci < colEnd && ci < srcRow.Cells.Count; ci++)
-                newRow.Cells.Add(srcRow.Cells[ci]);
-            dst.Rows.Add(newRow);
+            var sourceRow = src.Rows[index];
+            var row = new IrRow { HeightPt = sourceRow.HeightPt, CantSplit = sourceRow.CantSplit };
+            row.Cells.Capacity = columns.Length;
+            foreach (var column in columns)
+                row.Cells.Add(column < sourceRow.Cells.Count ? sourceRow.Cells[column] : new IrCell());
+            dst.Rows.Add(row);
         }
 
-        int extraTitleRows = (rowStart > 0 ? titleRows : 0);
-        if (extraTitleRows > 0 && dst.HeaderRowCount < extraTitleRows)
-            dst.HeaderRowCount = extraTitleRows;
+        // Move clipped anchors into each page and keep their spans inside the selected grid.
+        if (rows.Length == 0 || columns.Length == 0) return dst;
+        foreach (var (row, column, cell) in anchors)
+        {
+            if (reorderTitles)
+            {
+                int sourceRowSlot = Array.IndexOf(rows, row);
+                int sourceColumnSlot = Array.IndexOf(columns, column);
+                if (sourceRowSlot >= 0 && sourceColumnSlot >= 0)
+                    dst.Rows[sourceRowSlot].Cells[sourceColumnSlot] = new IrCell { Suppressed = true };
+                var keepContent = true;
+                foreach (var (top, bottom) in ProjectSpans(rows, row, cell.RowSpan))
+                {
+                    foreach (var (left, right) in ProjectSpans(columns, column, cell.ColSpan))
+                    {
+                        var anchor = keepContent ? cell : new IrCell { Style = cell.Style };
+                        dst.Rows[top].Cells[left] = anchor.WithSpan(bottom - top, right - left);
+                        keepContent = false;
+                    }
+                }
+                continue;
+            }
+
+            if (row > rows[^1]) break;
+            if (row + cell.RowSpan <= rows[0] || column > columns[^1] || column + cell.ColSpan <= columns[0]) continue;
+            var firstRow = LowerBound(rows, row);
+            var endRow = LowerBound(rows, row + cell.RowSpan);
+            var firstCol = LowerBound(columns, column);
+            var endCol = LowerBound(columns, column + cell.ColSpan);
+            if (firstRow >= endRow || firstCol >= endCol) continue;
+            var rowSpan = endRow - firstRow;
+            var colSpan = endCol - firstCol;
+            dst.Rows[firstRow].Cells[firstCol] = rowSpan == cell.RowSpan && colSpan == cell.ColSpan
+                ? cell : cell.WithSpan(rowSpan, colSpan);
+        }
+
         return dst;
+    }
+
+    private static IEnumerable<(int Start, int End)> ProjectSpans(int[] indices, int start, int span)
+    {
+        int index = 0;
+        while (index < indices.Length)
+        {
+            if (indices[index] < start || indices[index] - start >= span)
+            {
+                index++;
+                continue;
+            }
+            int first = index++;
+            while (index < indices.Length && indices[index] >= start && indices[index] - start < span) index++;
+            yield return (first, index);
+        }
+    }
+
+    private static int[] SelectIndices(int start, int end, int titles, int count)
+    {
+        titles = Math.Clamp(titles, 0, count);
+        start = Math.Max(start, titles);
+        end = Math.Clamp(end, 0, count);
+        var indices = new int[titles + Math.Max(0, end - start)];
+        for (int index = 0; index < titles; index++) indices[index] = index;
+        for (int index = titles; index < indices.Length; index++) indices[index] = start + index - titles;
+        return indices;
+    }
+
+    private static int LowerBound(int[] indices, int value)
+    {
+        var index = Array.BinarySearch(indices, value);
+        return index < 0 ? ~index : index;
     }
 
     /// <summary>

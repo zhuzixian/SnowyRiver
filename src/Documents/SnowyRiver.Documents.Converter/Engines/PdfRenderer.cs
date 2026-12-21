@@ -45,7 +45,8 @@ internal static class PdfRenderer
 
     public static void Render(IrDocument ir, Stream target, ConversionOptions options) => Render(ir, target, options, null);
 
-    public static void Render(IrDocument ir, Stream target, ConversionOptions options, ConversionDiagnostics? diagnostics)
+    public static void Render(IrDocument ir, Stream target, ConversionOptions options, ConversionDiagnostics? diagnostics,
+        CancellationToken cancellationToken = default)
     {
         _currentIr = ir;
         try
@@ -63,7 +64,7 @@ internal static class PdfRenderer
                 .ToList()
             : new List<IrParagraph>();
 
-        Document.Create(container =>
+        var document = Document.Create(container =>
         {
             if (headings.Count > 0)
             {
@@ -91,6 +92,7 @@ internal static class PdfRenderer
             }
             foreach (var sec in sections)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 container.Page(page =>
                 {
                     var props = sec.Properties;
@@ -214,7 +216,7 @@ internal static class PdfRenderer
                         if (colCount <= 1)
                         {
                             foreach (var block in sec.Blocks)
-                                RenderBlock(col, block, ir, options, props, contentWidthPt);
+                                RenderBlock(col, block, ir, options, props, contentWidthPt, cancellationToken);
                         }
                         else
                         {
@@ -244,7 +246,7 @@ internal static class PdfRenderer
                                     {
                                         bc.Spacing(6);
                                         foreach (var block in bucket)
-                                            RenderBlock(bc, block, ir, options, props, perColWidthPt);
+                                            RenderBlock(bc, block, ir, options, props, perColWidthPt, cancellationToken);
                                     });
                                 }
                             });
@@ -351,7 +353,10 @@ internal static class PdfRenderer
                 PdfImageCompression.VeryLow => ImageCompressionQuality.VeryLow,
                 _ => ImageCompressionQuality.High,
             },
-        }).GeneratePdf(target);
+        });
+        cancellationToken.ThrowIfCancellationRequested();
+        document.GeneratePdf(target);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // 可选：加密后处理。QuestPDF 加密 API 仅暴露文件路径形式，
         // 因此把生成的 PDF 暂存到临时文件、加密后再回写到 target。
@@ -527,8 +532,10 @@ internal static class PdfRenderer
         public List<IrBlock> Blocks { get; } = new();
     }
 
-    private static void RenderBlock(ColumnDescriptor col, IrBlock block, IrDocument ir, ConversionOptions options, IrSectionProperties? sectionProps = null, double contentWidthPt = 0)
+    private static void RenderBlock(ColumnDescriptor col, IrBlock block, IrDocument ir, ConversionOptions options,
+        IrSectionProperties? sectionProps, double contentWidthPt, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (block.PageBreak != null)
         {
             col.Item().PageBreak();
@@ -561,33 +568,27 @@ internal static class PdfRenderer
             if (hBreaks.Count == 0 && vBreaks.Count == 0)
             {
                 if (centerH)
-                    col.Item().AlignCenter().Element(c => RenderTable(c, table, options, contentWidthPt));
+                    col.Item().AlignCenter().Element(c => RenderTable(c, table, options, contentWidthPt, cancellationToken));
                 else
-                    col.Item().Element(c => RenderTable(c, table, options, contentWidthPt));
+                    col.Item().Element(c => RenderTable(c, table, options, contentWidthPt, cancellationToken));
             }
             else
             {
-                int totalCols = table.Rows.Max(r => r.Cells.Sum(cc => Math.Max(1, cc.ColSpan)));
-                var colSlices = TableLayoutHelper.SliceRanges(vBreaks, totalCols);
-                var rowSlices = TableLayoutHelper.SliceRanges(hBreaks, table.Rows.Count);
                 int titleCols = Math.Max(0, table.PrintTitleColCount);
                 int titleRows = Math.Max(0, table.PrintTitleRowCount);
+                var slicer = new TableLayoutHelper.TableSlicer(table);
                 bool first = true;
-                for (int rs = 0; rs < rowSlices.Count; rs++)
+                foreach (var (rowStart, rowEnd, colStart, colEnd) in
+                    TableLayoutHelper.EnumeratePageSlices(table, sectionProps?.PrintDownThenOver == true))
                 {
-                    for (int cs = 0; cs < colSlices.Count; cs++)
-                    {
-                        if (!first) col.Item().PageBreak();
-                        first = false;
-                        var sliced = TableLayoutHelper.SliceTable(table,
-                            rowSlices[rs].start, rowSlices[rs].end,
-                            colSlices[cs].start, colSlices[cs].end,
-                            titleRows, titleCols);
-                        if (centerH)
-                            col.Item().AlignCenter().Element(c => RenderTable(c, sliced, options, contentWidthPt));
-                        else
-                            col.Item().Element(c => RenderTable(c, sliced, options, contentWidthPt));
-                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!first) col.Item().PageBreak();
+                    first = false;
+                    var sliced = slicer.Slice(rowStart, rowEnd, colStart, colEnd, titleRows, titleCols);
+                    if (centerH)
+                        col.Item().AlignCenter().Element(c => RenderTable(c, sliced, options, contentWidthPt, cancellationToken));
+                    else
+                        col.Item().Element(c => RenderTable(c, sliced, options, contentWidthPt, cancellationToken));
                 }
             }
         }
@@ -932,10 +933,11 @@ internal static class PdfRenderer
     /// </summary>
     internal const float MinTableColumnWidthPt = 16f;
 
-    private static void RenderTable(IContainer container, IrTable table, ConversionOptions options, double contentWidthPt = 0)
+    private static void RenderTable(IContainer container, IrTable table, ConversionOptions options, double contentWidthPt,
+        CancellationToken cancellationToken)
     {
         if (table.Rows.Count == 0) return;
-        int colCount = Math.Max(1, table.Rows.Max(r => r.Cells.Count));
+        int colCount = Math.Max(1, table.ColumnCount);
 
         // 仅当抬高 MinTableColumnWidthPt 下限会显著放大总宽（>5%）时才回退到 RelativeColumn，
         // 否则继续使用 Excel 原始列宽（ConstantColumn）保持与原文档一致的视觉排版。
@@ -977,35 +979,41 @@ internal static class PdfRenderer
                 }
             });
 
-            int headerCount = Math.Min(Math.Max(0, table.HeaderRowCount), table.Rows.Count);
+            int headerCount = TableLayoutHelper.GetRepeatableHeaderCount(table);
 
             if (headerCount > 0)
             {
                 t.Header(h =>
                 {
                     for (int ri = 0; ri < headerCount; ri++)
-                        RenderTableRow(h.Cell, table.Rows[ri], options, table.PrintGridlines, table, ri);
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        RenderTableRow(h.Cell, table.Rows[ri], options, table.PrintGridlines, table, ri, ri + 1);
+                    }
                 });
             }
 
             for (int ri = headerCount; ri < table.Rows.Count; ri++)
-                RenderTableRow(t.Cell, table.Rows[ri], options, table.PrintGridlines, table, ri);
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                RenderTableRow(t.Cell, table.Rows[ri], options, table.PrintGridlines, table, ri, ri - headerCount + 1);
+            }
         });
     }
 
-    private static void RenderTableRow(System.Func<QuestPDF.Elements.Table.ITableCellContainer> cellFactory, IrRow row, ConversionOptions options, bool gridlines, IrTable table, int rowIndex)
+    private static void RenderTableRow(System.Func<QuestPDF.Elements.Table.ITableCellContainer> cellFactory, IrRow row,
+        ConversionOptions options, bool gridlines, IrTable table, int rowIndex, int gridRow)
     {
         // 不为普通（非合并）单元格强制 MinHeight：Excel 中许多行被设为偏大的显示高度（供表格留白），
         // 在 PDF 中以 11pt 字体渲染本只需 ~14pt，被 MinHeight 抬到 20pt+ 会使整张表明显变高。
         // 仅在 RowSpan>1 的锚定单元格上设置 MinHeight，以保证合并区能跨越多行。
 
-        foreach (var cell in row.Cells)
+        for (int column = 0; column < row.Cells.Count; column++)
         {
-            // 被合并区域覆盖的从属位置不渲染：QuestPDF Table 的 RowSpan/ColSpan 会自动跳过被锚定单元格
-            // 覆盖的网格槽，如果再为 suppressed 位置 emit 占位 cell，会导致 auto-flow 错位。
-            if (cell.Suppressed) continue;
+            var cell = row.Cells[column];
+            if (cell.Suppressed || cell.Omitted) continue;
 
-            var c = cellFactory();
+            var c = cellFactory().Row((uint)gridRow).Column((uint)column + 1);
             if (cell.RowSpan > 1) c = c.RowSpan((uint)cell.RowSpan);
             if (cell.ColSpan > 1) c = c.ColumnSpan((uint)cell.ColSpan);
 

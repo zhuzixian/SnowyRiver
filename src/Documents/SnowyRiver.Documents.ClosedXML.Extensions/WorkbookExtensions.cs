@@ -563,6 +563,8 @@ public static class WorkbookExtensions
         /// <returns>CSV 格式的字符串</returns>
         public string ExportToCsv(string delimiter = ",", bool includeHeaders = true)
         {
+            ArgumentException.ThrowIfNullOrEmpty(delimiter);
+
             var range = worksheet.RangeUsed();
             if (range == null) return string.Empty;
 
@@ -576,13 +578,14 @@ public static class WorkbookExtensions
                 {
                     var cellValue = worksheet.Cell(row, col).GetStringOrDefault();
                     // 处理包含分隔符或换行的值
-                    if (cellValue.Contains(delimiter) || cellValue.Contains('\n') || cellValue.Contains('"'))
+                    if (cellValue.Contains(delimiter, StringComparison.Ordinal) ||
+                        cellValue.AsSpan().IndexOfAny('\r', '\n', '"') >= 0)
                     {
                         cellValue = $"\"{cellValue.Replace("\"", "\"\"")}\"";
                     }
                     values.Add(cellValue);
                 }
-                sb.AppendLine(string.Join(delimiter, values));
+                sb.AppendJoin(delimiter, values).Append("\r\n");
             }
 
             return sb.ToString();
@@ -689,45 +692,36 @@ public static class WorkbookExtensions
         }
 
         /// <summary>
-        /// 从二维数组填充范围
+        /// 从范围的左上角填充二维数组，保留单元格值类型。
         /// </summary>
         /// <param name="data">二维数据数组</param>
+        /// <exception cref="ArgumentException">当非空数组超出目标范围时抛出。</exception>
         public void FromArray(object[,] data)
         {
             ArgumentNullException.ThrowIfNull(data);
 
             var rowCount = data.GetLength(0);
             var colCount = data.GetLength(1);
+            if (rowCount == 0 || colCount == 0) return;
+            if (rowCount > range.RowCount() || colCount > range.ColumnCount())
+                throw new ArgumentException("The array does not fit in the target range.", nameof(data));
 
-            var firstCell = range.FirstCell();
-            var targetRange = firstCell.Worksheet.Range(
-                firstCell.Address.RowNumber,
-                firstCell.Address.ColumnNumber,
-                firstCell.Address.RowNumber + rowCount - 1,
-                firstCell.Address.ColumnNumber + colCount - 1);
-
-            var rowIndex = 0;
-            foreach (var row in targetRange.Rows())
+            var values = new XLCellValue[rowCount, colCount];
+            var firstRow = data.GetLowerBound(0);
+            var firstColumn = data.GetLowerBound(1);
+            for (var row = 0; row < rowCount; row++)
             {
-                var colIndex = 0;
-                foreach (var cell in row.Cells())
+                for (var column = 0; column < colCount; column++)
                 {
-                    if (rowIndex < rowCount && colIndex < colCount)
-                    {
-                        var value = data[rowIndex, colIndex];
-                        cell.Value = value switch
-                        {
-                            string strValue => strValue,
-                            double doubleValue => doubleValue,
-                            int intValue => intValue,
-                            DateTime dateValue => dateValue,
-                            bool boolValue => boolValue,
-                            _ => value?.ToString() ?? string.Empty
-                        };
-                    }
-                    colIndex++;
+                    var value = data[firstRow + row, firstColumn + column];
+                    values[row, column] = value is XLCellValue cellValue ? cellValue : XLCellValue.FromObject(value, null);
                 }
-                rowIndex++;
+            }
+
+            for (var row = 0; row < rowCount; row++)
+            {
+                for (var column = 0; column < colCount; column++)
+                    range.Cell(row + 1, column + 1).Value = values[row, column];
             }
         }
 

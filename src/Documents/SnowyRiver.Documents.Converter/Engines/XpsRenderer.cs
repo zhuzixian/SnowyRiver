@@ -17,12 +17,13 @@ namespace SnowyRiver.Documents.Converter.Engines;
 /// <summary>
 /// 把 PDF 流栅格化为图像并封装到 XPS。Windows-only。
 /// </summary>
-internal static class XpsRenderer
+internal static partial class XpsRenderer
 {
     [System.ThreadStatic]
     private static IrDocument? _currentIr;
 
-    public static void RenderPdfToXps(Stream pdfSource, Stream xpsTarget, ConversionOptions options)
+    public static void RenderPdfToXps(Stream pdfSource, Stream xpsTarget, ConversionOptions options,
+        CancellationToken cancellationToken = default)
     {
         // PDFtoImage.Conversion 需要 Stream 可读且支持 Seek。
         var pdfBytes = ReadAllBytes(pdfSource);
@@ -46,6 +47,7 @@ internal static class XpsRenderer
                     {
                         using (bitmap)
                         {
+                            cancellationToken.ThrowIfCancellationRequested();
                             var fp = BuildFixedPage(bitmap, dpi);
                             var pageContent = new PageContent { Child = fp };
                             fixedDoc.Pages.Add(pageContent);
@@ -63,11 +65,13 @@ internal static class XpsRenderer
                 }
 
                 var writer = XpsDocument.CreateXpsDocumentWriter(xpsDoc);
+                cancellationToken.ThrowIfCancellationRequested();
                 writer.Write(fixedDoc);
             }
 
             // 把临时 XPS 文件流拷贝到目标流
             using var fs = new FileStream(tempXpsPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            cancellationToken.ThrowIfCancellationRequested();
             fs.CopyTo(xpsTarget);
         }
         finally
@@ -139,7 +143,8 @@ internal static class XpsRenderer
     /// 直接把 IR 渲染为基于 FlowDocument 的 XPS（不经过 PDF 栅格化），保持矢量与文本可选。
     /// 仅支持段落与表格的简化渲染；图片与复杂分节会回退到“PDF→栅格→XPS”路径。
     /// </summary>
-    public static void RenderIrToXps(IrDocument ir, Stream xpsTarget, ConversionOptions options)
+    public static void RenderIrToXps(IrDocument ir, Stream xpsTarget, ConversionOptions options,
+        CancellationToken cancellationToken = default, bool excelLayout = false)
     {
         _currentIr = ir;
         var tempXpsPath = Path.Combine(Path.GetTempPath(), $"snowyriver_xps_{Guid.NewGuid():N}.xps");
@@ -149,102 +154,24 @@ internal static class XpsRenderer
             {
                 using var xpsDoc = new XpsDocument(package, CompressionOption.Maximum);
 
-                var flowDoc = new FlowDocument
-                {
-                    PageWidth = ir.PageWidthPt * 96.0 / 72.0,
-                    PageHeight = ir.PageHeightPt * 96.0 / 72.0,
-                    PagePadding = new Thickness(ir.MarginPt * 96.0 / 72.0),
-                    ColumnWidth = double.PositiveInfinity,
-                    FontFamily = new FontFamily(options.DefaultFontFamily),
-                    FontSize = 11 * 96.0 / 72.0,
-                };
-
-                // 应用首个含多列的节属性到 FlowDocument（FlowDocument 仅有全局列宽/列间距）。
-                var firstMultiCol = ir.Blocks
-                    .Where(b => b.Section != null && b.Section.ColumnCount > 1)
-                    .Select(b => b.Section!)
-                    .FirstOrDefault();
-                if (firstMultiCol != null)
-                {
-                    double pageWidthPx = (firstMultiCol.PageWidthPt ?? ir.PageWidthPt) * 96.0 / 72.0;
-                    double padPx = ((firstMultiCol.MarginLeftPt ?? ir.MarginPt) + (firstMultiCol.MarginRightPt ?? ir.MarginPt)) * 96.0 / 72.0;
-                    double gapPx = (firstMultiCol.ColumnSpacingPt ?? 12) * 96.0 / 72.0;
-                    int n = firstMultiCol.ColumnCount;
-                    double colW = Math.Max(48, (pageWidthPx - padPx - gapPx * (n - 1)) / n);
-                    flowDoc.ColumnWidth = colW;
-                    flowDoc.ColumnGap = gapPx;
-                    flowDoc.IsColumnWidthFlexible = false;
-                }
-
-                IrSectionProperties? currentSection = null;
-                double currentContentWidthPt = Math.Max(1, ir.PageWidthPt - 2 * ir.MarginPt);
-                foreach (var block in ir.Blocks)
-                {
-                    if (block.Section != null)
-                    {
-                        currentSection = block.Section;
-                        double pw = block.Section.PageWidthPt ?? ir.PageWidthPt;
-                        double ml = block.Section.MarginLeftPt ?? ir.MarginPt;
-                        double mr = block.Section.MarginRightPt ?? ir.MarginPt;
-                        currentContentWidthPt = Math.Max(1, pw - ml - mr);
-                        continue;
-                    }
-                    if (block.Paragraph != null)
-                    {
-                        flowDoc.Blocks.Add(BuildFlowParagraph(block.Paragraph, options));
-                    }
-                    else if (block.Table != null)
-                    {
-                        // 第九轮：XPS 端同等消费 Excel 打印语义。
-                        var scaled = TableLayoutHelper.ApplyExcelScaling(block.Table, currentSection, currentContentWidthPt);
-                        AppendFlowTableSliced(flowDoc, scaled, options);
-                    }
-                    else if (block.PageBreak != null)
-                    {
-                        var p = new System.Windows.Documents.Paragraph { BreakPageBefore = true };
-                        flowDoc.Blocks.Add(p);
-                    }
-                    else if (block.Shape != null)
-                    {
-                        // 文本框/形状：以左侧 4pt 缩进与浅灰边框近似呈现
-                        foreach (var sp in block.Shape.Paragraphs)
-                        {
-                            var fp = BuildFlowParagraph(sp, options);
-                            fp.BorderBrush = Brushes.LightGray;
-                            fp.BorderThickness = new Thickness(0.5);
-                            fp.Padding = new Thickness(4);
-                            flowDoc.Blocks.Add(fp);
-                        }
-                    }
-                    else if (block.Image != null)
-                    {
-                        var imgPara = BuildFlowImage(block.Image);
-                        if (imgPara != null) flowDoc.Blocks.Add(imgPara);
-                    }
-                    else if (block.TocField != null)
-                    {
-                        AppendTocToFlow(flowDoc, ir, block.TocField, options);
-                    }
-                    // 图片暂跳过：FlowDocument 直出路径侧重文本保真。
-                }
-
-                AppendNotesToFlow(flowDoc, ir, options);
-                AppendCommentsToFlow(flowDoc, ir, options);
-
-                IDocumentPaginatorSource paginatorSource = flowDoc;
+                var paginator = excelLayout
+                    ? BuildExcelPaginator(ir, options, cancellationToken)
+                    : BuildFlowPaginator(ir, options, cancellationToken);
                 var writer = XpsDocument.CreateXpsDocumentWriter(xpsDoc);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!string.IsNullOrWhiteSpace(options.WatermarkText))
                 {
-                    var fixedDoc = BuildFixedDocumentWithWatermark(paginatorSource.DocumentPaginator, options);
+                    var fixedDoc = BuildFixedDocumentWithWatermark(paginator, options, cancellationToken);
                     writer.Write(fixedDoc);
                 }
                 else
                 {
-                    writer.Write(paginatorSource.DocumentPaginator);
+                    writer.Write(paginator);
                 }
             }
 
             using var fs = new FileStream(tempXpsPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            cancellationToken.ThrowIfCancellationRequested();
             fs.CopyTo(xpsTarget);
         }
         finally
@@ -252,6 +179,94 @@ internal static class XpsRenderer
             try { if (File.Exists(tempXpsPath)) File.Delete(tempXpsPath); } catch { /* ignore */ }
             _currentIr = null;
         }
+    }
+
+    private static DocumentPaginator BuildFlowPaginator(IrDocument ir, ConversionOptions options,
+        CancellationToken cancellationToken)
+    {
+        var flowDoc = new FlowDocument
+        {
+            PageWidth = ir.PageWidthPt * 96.0 / 72.0,
+            PageHeight = ir.PageHeightPt * 96.0 / 72.0,
+            PagePadding = new Thickness(ir.MarginPt * 96.0 / 72.0),
+            ColumnWidth = double.PositiveInfinity,
+            FontFamily = new FontFamily(options.DefaultFontFamily),
+            FontSize = 11 * 96.0 / 72.0,
+        };
+
+        // 应用首个含多列的节属性到 FlowDocument（FlowDocument 仅有全局列宽/列间距）。
+        var firstMultiCol = ir.Blocks
+            .Where(b => b.Section != null && b.Section.ColumnCount > 1)
+            .Select(b => b.Section!)
+            .FirstOrDefault();
+        if (firstMultiCol != null)
+        {
+            double pageWidthPx = (firstMultiCol.PageWidthPt ?? ir.PageWidthPt) * 96.0 / 72.0;
+            double padPx = ((firstMultiCol.MarginLeftPt ?? ir.MarginPt) + (firstMultiCol.MarginRightPt ?? ir.MarginPt)) * 96.0 / 72.0;
+            double gapPx = (firstMultiCol.ColumnSpacingPt ?? 12) * 96.0 / 72.0;
+            int n = firstMultiCol.ColumnCount;
+            double colW = Math.Max(48, (pageWidthPx - padPx - gapPx * (n - 1)) / n);
+            flowDoc.ColumnWidth = colW;
+            flowDoc.ColumnGap = gapPx;
+            flowDoc.IsColumnWidthFlexible = false;
+        }
+
+        IrSectionProperties? currentSection = null;
+        double currentContentWidthPt = Math.Max(1, ir.PageWidthPt - 2 * ir.MarginPt);
+        foreach (var block in ir.Blocks)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (block.Section != null)
+            {
+                currentSection = block.Section;
+                double pw = block.Section.PageWidthPt ?? ir.PageWidthPt;
+                double ml = block.Section.MarginLeftPt ?? ir.MarginPt;
+                double mr = block.Section.MarginRightPt ?? ir.MarginPt;
+                currentContentWidthPt = Math.Max(1, pw - ml - mr);
+                continue;
+            }
+            if (block.Paragraph != null)
+            {
+                flowDoc.Blocks.Add(BuildFlowParagraph(block.Paragraph, options));
+            }
+            else if (block.Table != null)
+            {
+                // 第九轮：XPS 端同等消费 Excel 打印语义。
+                var scaled = TableLayoutHelper.ApplyExcelScaling(block.Table, currentSection, currentContentWidthPt);
+                AppendFlowTableSliced(flowDoc, scaled, options, cancellationToken);
+            }
+            else if (block.PageBreak != null)
+            {
+                var p = new System.Windows.Documents.Paragraph { BreakPageBefore = true };
+                flowDoc.Blocks.Add(p);
+            }
+            else if (block.Shape != null)
+            {
+                // 文本框/形状：以左侧 4pt 缩进与浅灰边框近似呈现
+                foreach (var sp in block.Shape.Paragraphs)
+                {
+                    var fp = BuildFlowParagraph(sp, options);
+                    fp.BorderBrush = Brushes.LightGray;
+                    fp.BorderThickness = new Thickness(0.5);
+                    fp.Padding = new Thickness(4);
+                    flowDoc.Blocks.Add(fp);
+                }
+            }
+            else if (block.Image != null)
+            {
+                var imgPara = BuildFlowImage(block.Image);
+                if (imgPara != null) flowDoc.Blocks.Add(imgPara);
+            }
+            else if (block.TocField != null)
+            {
+                AppendTocToFlow(flowDoc, ir, block.TocField, options);
+            }
+            // 图片暂跳过：FlowDocument 直出路径侧重文本保真。
+        }
+
+        AppendNotesToFlow(flowDoc, ir, options);
+        AppendCommentsToFlow(flowDoc, ir, options);
+        return ((IDocumentPaginatorSource)flowDoc).DocumentPaginator;
     }
 
     private static void AppendNotesToFlow(FlowDocument flowDoc, IrDocument ir, ConversionOptions options)
@@ -290,7 +305,7 @@ internal static class XpsRenderer
         }
     }
 
-    private static FixedDocument BuildFixedDocumentWithWatermark(System.Windows.Documents.DocumentPaginator paginator, ConversionOptions options)
+    private static FixedDocument BuildFixedDocumentWithWatermark(System.Windows.Documents.DocumentPaginator paginator, ConversionOptions options, CancellationToken cancellationToken)
     {
         var fixedDoc = new FixedDocument();
         Color color;
@@ -300,6 +315,7 @@ internal static class XpsRenderer
 
         for (int i = 0; i < paginator.PageCount; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var docPage = paginator.GetPage(i);
             var size = docPage.Size;
 
@@ -581,6 +597,12 @@ internal static class XpsRenderer
                 continue;
             }
 
+            if (text == "\n")
+            {
+                fp.Inlines.Add(new System.Windows.Documents.LineBreak());
+                continue;
+            }
+
             var run = new System.Windows.Documents.Run(text);
             if (!string.IsNullOrEmpty(r.FontFamily)) run.FontFamily = new FontFamily(r.FontFamily);
             if (r.FontSize.HasValue) run.FontSize = r.FontSize.Value * 96.0 / 72.0;
@@ -624,7 +646,8 @@ internal static class XpsRenderer
         return fp;
     }
 
-    private static void AppendFlowTableSliced(FlowDocument flowDoc, IrTable table, ConversionOptions options)
+    private static void AppendFlowTableSliced(FlowDocument flowDoc, IrTable table, ConversionOptions options,
+        CancellationToken cancellationToken)
     {
         var hBreaks = table.HorizontalPageBreakRowIndices
             .Where(i => i > 0 && i < table.Rows.Count)
@@ -634,37 +657,31 @@ internal static class XpsRenderer
 
         if (hBreaks.Count == 0 && vBreaks.Count == 0)
         {
-            flowDoc.Blocks.Add(BuildFlowTable(table, options));
+            flowDoc.Blocks.Add(BuildFlowTable(table, options, cancellationToken));
             return;
         }
 
-        int totalCols = table.Rows.Max(r => r.Cells.Sum(cc => Math.Max(1, cc.ColSpan)));
-        var colSlices = TableLayoutHelper.SliceRanges(vBreaks, totalCols);
-        var rowSlices = TableLayoutHelper.SliceRanges(hBreaks, table.Rows.Count);
+        var slicer = new TableLayoutHelper.TableSlicer(table);
         int titleCols = Math.Max(0, table.PrintTitleColCount);
         int titleRows = Math.Max(0, table.PrintTitleRowCount);
         bool first = true;
-        for (int rs = 0; rs < rowSlices.Count; rs++)
+        foreach (var (rowStart, rowEnd, colStart, colEnd) in TableLayoutHelper.EnumeratePageSlices(table, downThenOver: false))
         {
-            for (int cs = 0; cs < colSlices.Count; cs++)
-            {
-                if (!first)
-                    flowDoc.Blocks.Add(new System.Windows.Documents.Paragraph { BreakPageBefore = true });
-                first = false;
-                var sliced = TableLayoutHelper.SliceTable(table,
-                    rowSlices[rs].start, rowSlices[rs].end,
-                    colSlices[cs].start, colSlices[cs].end,
-                    titleRows, titleCols);
-                flowDoc.Blocks.Add(BuildFlowTable(sliced, options));
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!first)
+                flowDoc.Blocks.Add(new System.Windows.Documents.Paragraph { BreakPageBefore = true });
+            first = false;
+            var sliced = slicer.Slice(rowStart, rowEnd, colStart, colEnd, titleRows, titleCols);
+            flowDoc.Blocks.Add(BuildFlowTable(sliced, options, cancellationToken));
         }
     }
 
-    private static System.Windows.Documents.Table BuildFlowTable(IrTable table, ConversionOptions options)
+    private static System.Windows.Documents.Table BuildFlowTable(IrTable table, ConversionOptions options,
+        CancellationToken cancellationToken)
     {
         var t = new System.Windows.Documents.Table { CellSpacing = 0 };
         bool gridlines = table.PrintGridlines;
-        int colCount = Math.Max(1, table.Rows.Count == 0 ? table.ColumnWidthsPt.Count : table.Rows.Max(r => r.Cells.Count));
+        int colCount = Math.Max(1, table.ColumnCount);
         for (int i = 0; i < colCount; i++)
         {
             var col = new TableColumn();
@@ -678,11 +695,17 @@ internal static class XpsRenderer
         int rowIdx = 0;
         foreach (var row in table.Rows)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var tr = new TableRow();
             bool isHeader = rowIdx < headerCount;
             foreach (var cell in row.Cells)
             {
                 if (cell.Suppressed) continue;
+                if (cell.Omitted)
+                {
+                    tr.Cells.Add(new TableCell());
+                    continue;
+                }
                 var tc = new TableCell
                 {
                     BorderBrush = Brushes.Gray,

@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\Documents\SnowyRiver.Documents.Converter\SnowyRiver.Documents.Converter.csproj" />
+    <ProjectReference Include="..\..\..\Documents\SnowyRiver.Documents.ClosedXML.Extensions\SnowyRiver.Documents.ClosedXML.Extensions.csproj" />
   </ItemGroup>
 
   <ItemGroup>

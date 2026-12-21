@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -49,10 +50,14 @@ class GitHub:
 
 
 def build_inputs():
+    sdk_version = subprocess.check_output(["dotnet", "--version"], text=True).strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", sdk_version):
+        raise ValueError("Could not determine the active .NET SDK version")
     return {
         "tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
         "configuration": os.environ["BUILD_CONFIGURATION"],
         "dotnet_version": os.environ["DOTNET_VERSION"],
+        "sdk_version": sdk_version,
         "runner_arch": os.environ.get("RUNNER_ARCH"),
         "image_os": os.environ.get("ImageOS"),
         "image_version": os.environ.get("ImageVersion"),
@@ -104,7 +109,15 @@ def find_verification(github, repository_id, commit, inputs, now):
     if len(artifacts) != 1 or artifacts[0]["expired"]:
         return None
     expected = {"inputs": inputs, **run_identity(pr["number"], head["sha"], run_id, attempt)}
-    return run_id if github.receipt(artifacts[0]["id"]) == expected else None
+    receipt = github.receipt(artifacts[0]["id"])
+    if receipt == expected:
+        return run_id
+    recorded = receipt.get("inputs") if isinstance(receipt, dict) else None
+    if isinstance(recorded, dict):
+        differences = sorted(key for key in inputs if recorded.get(key) != inputs[key])
+        if differences:
+            print(f"Windows verification inputs differ: {', '.join(differences)}.")
+    return None
 
 
 def main():
@@ -118,12 +131,14 @@ def main():
                                 int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]))
         inputs = build_inputs()
         args.record.write_text(json.dumps({"inputs": inputs, **identity}), encoding="utf-8")
-        print(f"Recorded Windows verification for tree {inputs['tree']}.")
+        print(f"Recorded Windows verification for tree {inputs['tree']} using .NET SDK {inputs['sdk_version']}.")
         return
 
     try:
+        inputs = build_inputs()
+        print(f"Active .NET SDK: {inputs['sdk_version']} ({inputs['configuration']}).")
         run_id = find_verification(GitHub(os.environ["GITHUB_REPOSITORY"]), int(os.environ["GITHUB_REPOSITORY_ID"]),
-                                   os.environ["GITHUB_SHA"], build_inputs(), datetime.now(timezone.utc))
+                                   os.environ["GITHUB_SHA"], inputs, datetime.now(timezone.utc))
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
         print(f"Could not confirm prior Windows verification ({type(error).__name__}). Running the suite.")
         return
@@ -135,7 +150,7 @@ def main():
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         output.write(f"run-id={run_id}\n")
     url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
-    print(f"Reusing successful Windows verification for the same Git tree and runner image from {url}.")
+    print(f"Reusing successful Windows verification for the same Git tree and build environment from {url}.")
 
 
 if __name__ == "__main__":

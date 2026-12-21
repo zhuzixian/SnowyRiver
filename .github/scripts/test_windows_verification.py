@@ -1,7 +1,10 @@
 from datetime import datetime, timedelta, timezone
+import os
+import subprocess
 import unittest
+from unittest.mock import patch
 
-from windows_verification import REQUIRED_STEPS, WORKFLOW, find_verification, run_identity
+from windows_verification import REQUIRED_STEPS, WORKFLOW, build_inputs, find_verification, run_identity
 
 
 class FakeGitHub:
@@ -51,6 +54,7 @@ class FakeGitHub:
 class WindowsVerificationTests(unittest.TestCase):
     def setUp(self):
         self.inputs = {"tree": "same", "configuration": "Release", "dotnet_version": "11.0.x",
+                       "sdk_version": "11.0.101",
                        "runner_arch": "X64", "image_os": "win25", "image_version": "20261213.340.1"}
         self.now = datetime(2026, 12, 21, tzinfo=timezone.utc)
         self.github = FakeGitHub(self.inputs, self.now)
@@ -60,6 +64,18 @@ class WindowsVerificationTests(unittest.TestCase):
 
     def test_reuses_verified_snapshot(self):
         self.assertEqual(self.verification(), 18)
+
+    def test_build_inputs_measure_the_selected_sdk_under_a_floating_range(self):
+        with patch.dict(os.environ, {"BUILD_CONFIGURATION": "Release", "DOTNET_VERSION": "11.0.x"}), \
+                patch.object(subprocess, "check_output", side_effect=["11.0.100\n", "same\n"]) as run:
+            inputs = build_inputs()
+        run.assert_any_call(["dotnet", "--version"], text=True)
+        self.assertEqual(inputs["dotnet_version"], "11.0.x")
+        self.assertEqual(inputs["sdk_version"], "11.0.100")
+
+    def test_falls_back_on_receipt_without_the_selected_sdk(self):
+        del self.github.record["inputs"]["sdk_version"]
+        self.assertIsNone(self.verification())
 
     def test_falls_back_on_direct_push(self):
         self.github.pulls.clear()

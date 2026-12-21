@@ -29,18 +29,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      # Resolve the SDK before checking reuse. The configured version can be a floating range.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
       - name: Look up existing Windows verification
         id: existing-verification
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
         continue-on-error: true
-        working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python .github/scripts/windows_verification.py
-      - uses: actions/setup-dotnet@v4
-        if: steps.existing-verification.outputs.run-id == ''
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
+        run: python ../.github/scripts/windows_verification.py
       - name: Check release tag
         if: github.ref_type == 'tag'
         run: |
@@ -83,8 +82,7 @@ jobs:
       - name: Record Windows verification
         id: record-windows-verification
         if: github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository
-        working-directory: .
-        run: python .github/scripts/windows_verification.py --record (Join-Path $env:RUNNER_TEMP 'windows-verification.json')
+        run: python ../.github/scripts/windows_verification.py --record (Join-Path $env:RUNNER_TEMP 'windows-verification.json')
       - name: Upload Windows verification receipt
         if: steps.record-windows-verification.outcome == 'success'
         uses: actions/upload-artifact@v4

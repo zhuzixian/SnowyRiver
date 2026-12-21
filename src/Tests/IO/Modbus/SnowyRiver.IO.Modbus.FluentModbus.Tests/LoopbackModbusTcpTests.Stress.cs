@@ -80,8 +80,41 @@ public partial class LoopbackModbusTcpTests
         finally
         {
             client.Close();
-            server.Stop();
+            if (server is ModbusTcpServer closingTcpServer)
+                await StopStressTcpServerAsync(closingTcpServer, connections);
+            else
+                server.Stop();
         }
+    }
+
+    private static async Task StopStressTcpServerAsync(ModbusTcpServer server, LoopbackConnections connections)
+    {
+        connections.StopListening();
+        var cleanup = Stopwatch.StartNew();
+        while (cleanup.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            // The FluentModbus cleanup worker removes handlers under this lock. Let it
+            // drain first because Stop disposes the list without taking the lock itself.
+            if (Monitor.TryEnter(server.Lock))
+            {
+                try
+                {
+                    if (server.ConnectionCount == 0)
+                    {
+                        server.Stop();
+                        return;
+                    }
+                }
+                finally
+                {
+                    Monitor.Exit(server.Lock);
+                }
+            }
+
+            await Task.Delay(25);
+        }
+
+        throw new TimeoutException("The Modbus TCP stress server still had connection handlers during teardown.");
     }
 
     private static async Task<TimeSpan> VerifyStressRound(RetryModbusTcpClientBase client,

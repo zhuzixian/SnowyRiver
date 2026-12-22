@@ -94,12 +94,36 @@ jobs:
         id: record-windows-verification
         if: github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository
         run: python ../.github/scripts/windows_verification.py --record (Join-Path $env:RUNNER_TEMP 'windows-verification.json')
+      - name: Stage the receipt artifact fault on the second PR attempt
+        id: receipt-artifact-fixture
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-verification-missing-record-e2e' && github.run_attempt == 2 && steps.record-windows-verification.outcome == 'success'
+        env:
+          RECEIPT_TEST_FAULT: missing
+        run: |
+          $normal = Join-Path $env:RUNNER_TEMP 'windows-verification.json'
+          $payload = Get-Content -Raw -LiteralPath $normal
+          $record = $payload | ConvertFrom-Json
+          if ($record.attempt -ne 2 -or $record.run_id -ne [long]$env:GITHUB_RUN_ID) { throw 'Expected a genuine current attempt receipt.' }
+          Write-Host "RECEIPT_ARTIFACT_ORIGINAL $payload"
+          if ($env:RECEIPT_TEST_FAULT -eq 'missing') { exit 0 }
+          $stage = Join-Path $env:RUNNER_TEMP 'receipt-artifact-fixture'
+          New-Item -Path $stage -ItemType Directory | Out-Null
+          $staged = Join-Path $stage 'windows-verification.json'
+          if ($env:RECEIPT_TEST_FAULT -eq 'corrupt') {
+            [IO.File]::WriteAllText($staged, '{"pr":')
+          } elseif ($env:RECEIPT_TEST_FAULT -eq 'duplicate') {
+            $second = Join-Path $stage 'duplicate'
+            New-Item -Path $second -ItemType Directory | Out-Null
+            Copy-Item -LiteralPath $normal -Destination $staged
+            Copy-Item -LiteralPath $normal -Destination (Join-Path $second 'windows-verification.json')
+          } else { throw 'Unexpected receipt fixture.' }
+          "path=$stage" >> $env:GITHUB_OUTPUT
       - name: Upload Windows verification receipt
         if: steps.record-windows-verification.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: windows-verification
-          path: ${{ runner.temp }}/windows-verification.json
+          path: ${{ steps.receipt-artifact-fixture.outputs.path || format('{0}/windows-verification.json', runner.temp) }}
           retention-days: 2
           overwrite: true
           if-no-files-found: error

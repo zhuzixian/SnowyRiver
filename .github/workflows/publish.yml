@@ -217,8 +217,13 @@ jobs:
           run-id: ${{ github.run_id }}
           path: nupkgs
           merge-multiple: true
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
       - name: Verify existing packages and publish missing packages
         env:
           GH_TOKEN: ${{ github.token }}
           NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          # Let the publish journal and content check resolve uncertain submissions.
+          NUGET_ENHANCED_MAX_NETWORK_TRY_COUNT: '1'
         run: ./.github/scripts/Publish-NuGetRelease.ps1

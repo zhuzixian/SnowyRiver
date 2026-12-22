@@ -96,7 +96,7 @@ jobs:
         run: python ../.github/scripts/windows_verification.py --record (Join-Path $env:RUNNER_TEMP 'windows-verification.json')
       - name: Change only one receipt identity field on the second PR attempt
         id: receipt-identity-fixture
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-receipt-wrong-sha-e2e' && github.run_attempt == 2 && steps.record-windows-verification.outcome == 'success'
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-receipt-correct-identity-e2e' && github.run_attempt == 2 && steps.record-windows-verification.outcome == 'success'
         env:
           RECEIPT_IDENTITY_FIELD: head_sha
         run: |

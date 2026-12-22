@@ -63,7 +63,7 @@ jobs:
         run: python -B -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Compare isolated, reordered and empty-directory tests
         id: test-isolation
-        if: github.ref_type != 'tag' && steps.existing-verification.outputs.run-id == '' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-verification-skip-isolation-e2e' && github.run_attempt == 2)
+        if: github.ref_type != 'tag' && steps.existing-verification.outputs.run-id == ''
         run: |
           python ../.github/scripts/test-isolation.py --configuration $env:BUILD_CONFIGURATION --output (Join-Path $env:RUNNER_TEMP 'test-isolation')
           exit $LASTEXITCODE
@@ -75,7 +75,7 @@ jobs:
           path: ${{ runner.temp }}/test-isolation
       - name: Run the non-hardware regression suite
         id: test-regression
-        if: steps.existing-verification.outputs.run-id == ''
+        if: steps.existing-verification.outputs.run-id == '' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-verification-skip-regression-e2e' && github.run_attempt == 2)
         timeout-minutes: 12
         run: |
           $version = @()

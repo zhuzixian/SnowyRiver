@@ -128,30 +128,27 @@ function Test-PublishedPackage($package, [switch] $WaitForIndex) {
   }
 }
 
-function Send-Package($Client, [uri] $Endpoint, $Package) {
-    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Put, $Endpoint)
-    try {
-        $request.Headers.Add('X-NuGet-ApiKey', $env:NUGET_API_KEY)
-        $request.Headers.ConnectionClose = $true
-        $request.Content = [System.Net.Http.MultipartFormDataContent]::new()
-        $content = [System.Net.Http.StreamContent]::new([IO.File]::OpenRead($Package.Path))
-        $request.Content.Add($content, 'package', [IO.Path]::GetFileName($Package.Path))
-
-        # The journal survives artifact and cache removal. Record the intent before issuing the PUT.
-        Write-PushJournal submit $Package.Identity
-        Write-Host "PUT $Endpoint ($($Package.Label))"
-        $response = $Client.Send($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead)
-        try { return [int]$response.StatusCode }
-        finally { $response.Dispose() }
+function Send-Package([uri] $Endpoint, $Package) {
+    # Record the submission before the official client can send the package.
+    Write-PushJournal submit $Package.Identity
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = @(& dotnet $publisher $Endpoint.AbsoluteUri $Package.Path "$PushTimeoutSeconds" 2>&1)
+    $exitCode = $LASTEXITCODE
+    foreach ($line in $output) {
+        foreach ($part in ($line.ToString().Replace($env:NUGET_API_KEY, '***') -split '\r?\n')) { Write-Host "NuGet: $part" }
     }
-    finally { $request.Dispose() }
+    $errorStatus = @($output | Where-Object { $_ -is [string] -and $_ -cmatch '^HTTP [1-5][0-9]{2}$' })
+    [pscustomobject]@{
+        Success = $exitCode -eq 0
+        Status = if ($errorStatus.Count -eq 1) { [int]$errorStatus[0].Substring(5) } else { $null }
+    }
 }
 
 Write-PushJournal begin
 try {
     Confirm-FeedUri $Source
     $submitted = Read-PreviousSubmissions
-    $packages = @(Get-ChildItem -LiteralPath $PackageDirectory -Filter '*.nupkg' -File)
+    $packages = @(Get-ChildItem -LiteralPath $PackageDirectory -Filter '*.nupkg' -File | Sort-Object Name)
     if ($packages.Count -eq 0) { throw 'The release contains no NuGet packages.' }
     $index = Invoke-RestMethod $Source -TimeoutSec 30
     $feed = ($index.resources | Where-Object { $_.'@type' -eq 'PackageBaseAddress/3.0.0' } | Select-Object -First 1).'@id'
@@ -194,33 +191,21 @@ try {
 
     if ($toPublish.Count -eq 0) { return }
     if (!$env:NUGET_API_KEY) { throw 'The NuGet API key is missing.' }
-    $handler = [System.Net.Http.HttpClientHandler]::new()
-    $handler.AllowAutoRedirect = $false
-    $client = [System.Net.Http.HttpClient]::new($handler)
-    try {
-        $client.Timeout = [TimeSpan]::FromSeconds($PushTimeoutSeconds)
-        foreach ($package in $toPublish) {
-            $status = $null
-            try {
-                $status = Send-Package $client $endpoint $package
-            }
-            catch [System.Net.Http.HttpRequestException], [System.OperationCanceledException], [System.TimeoutException] {
-                # Keep transport failures and timeouts as uncertain submissions.
-                Write-Warning "$($package.Label) push did not return a response."
-            }
-            if ($status -ge 200 -and $status -lt 300) {
-                Write-Host "$($package.Label) was accepted (HTTP $status)."
-                continue
-            }
-            # A conflict can mean the package already exists. Verify its contents before proceeding.
-            if ($status -in @(400, 401, 403, 413, 415, 422)) {
-                Write-PushJournal reject $package.Identity
-                throw "$($package.Label) was rejected (HTTP $status)."
-            }
-            if (Test-PublishedPackage $package -WaitForIndex) { continue }
-            throw "$($package.Label) push could not be confirmed. Publishing has stopped."
+    $publisher = Join-Path $env:RUNNER_TEMP 'nuget-release-client/Push-NuGetPackage.dll'
+    if (!(Test-Path -LiteralPath $publisher -PathType Leaf)) { throw 'The official NuGet publish client has not been built.' }
+    foreach ($package in $toPublish) {
+        $response = Send-Package $endpoint $package
+        if ($response.Success) {
+            Write-Host "$($package.Label) was accepted by the official NuGet client."
+            continue
         }
+        if ($response.Status -in @(400, 401, 403, 413, 415, 422)) {
+            Write-PushJournal reject $package.Identity
+            throw "$($package.Label) was rejected (HTTP $($response.Status))."
+        }
+        # Verify the published bytes after a conflict or an uncertain submission.
+        if (Test-PublishedPackage $package -WaitForIndex) { continue }
+        throw "$($package.Label) push could not be confirmed. Publishing has stopped."
     }
-    finally { $client.Dispose() }
 }
 finally { Write-PushJournal end }

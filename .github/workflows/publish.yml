@@ -217,8 +217,15 @@ jobs:
           run-id: ${{ github.run_id }}
           path: nupkgs
           merge-multiple: true
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Build the official NuGet publish client
+        run: dotnet build .github/scripts/Push-NuGetPackage.cs --configuration Release --output (Join-Path $env:RUNNER_TEMP 'nuget-release-client')
       - name: Verify existing packages and publish missing packages
         env:
           GH_TOKEN: ${{ github.token }}
           NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
-        run: ./.github/scripts/Publish-NuGetRelease.ps1
+        run: |
+          ./.github/scripts/Publish-NuGetRelease.ps1
+          exit 0

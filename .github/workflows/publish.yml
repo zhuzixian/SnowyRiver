@@ -75,7 +75,7 @@ jobs:
           path: ${{ runner.temp }}/test-isolation
       - name: Run the non-hardware regression suite
         id: test-regression
-        if: steps.existing-verification.outputs.run-id == '' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-verification-restore-required-steps-e2e' && github.run_attempt == 2)
+        if: steps.existing-verification.outputs.run-id == ''
         timeout-minutes: 12
         run: |
           $version = @()

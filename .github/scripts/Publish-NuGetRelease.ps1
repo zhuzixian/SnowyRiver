@@ -128,20 +128,19 @@ function Test-PublishedPackage($package, [switch] $WaitForIndex) {
   }
 }
 
-function Send-Package($Package) {
+function Send-Package([uri] $Endpoint, $Package) {
     # Record the submission before the official client can send the package.
     Write-PushJournal submit $Package.Identity
     $PSNativeCommandUseErrorActionPreference = $false
-    $options = @('--source', $Source.AbsoluteUri, '--timeout', "$PushTimeoutSeconds", '--no-symbols', '--force-english-output')
-    if ($AllowLoopback) { $options += '--allow-insecure-connections' }
-    $output = @(& dotnet nuget push $Package.Path @options 2>&1)
+    $output = @(& dotnet $publisher $Endpoint.AbsoluteUri $Package.Path "$PushTimeoutSeconds" 2>&1)
     $exitCode = $LASTEXITCODE
-    $safeOutput = ($output | ForEach-Object { $_.ToString().Replace($env:NUGET_API_KEY, '***') }) -join "`n"
-    foreach ($line in ($safeOutput -split '\r?\n')) { Write-Host "NuGet: $line" }
-    $errorStatus = [regex]::Match($safeOutput, '(?im)^error: *Response status code does not indicate success: *(\d{3})\b')
+    foreach ($line in $output) {
+        foreach ($part in ($line.ToString().Replace($env:NUGET_API_KEY, '***') -split '\r?\n')) { Write-Host "NuGet: $part" }
+    }
+    $errorStatus = @($output | Where-Object { $_ -is [string] -and $_ -cmatch '^HTTP [1-5][0-9]{2}$' })
     [pscustomobject]@{
         Success = $exitCode -eq 0
-        Status = if ($errorStatus.Success) { [int]$errorStatus.Groups[1].Value } else { $null }
+        Status = if ($errorStatus.Count -eq 1) { [int]$errorStatus[0].Substring(5) } else { $null }
     }
 }
 
@@ -192,8 +191,10 @@ try {
 
     if ($toPublish.Count -eq 0) { return }
     if (!$env:NUGET_API_KEY) { throw 'The NuGet API key is missing.' }
+    $publisher = Join-Path $env:RUNNER_TEMP 'nuget-release-client/Push-NuGetPackage.dll'
+    if (!(Test-Path -LiteralPath $publisher -PathType Leaf)) { throw 'The official NuGet publish client has not been built.' }
     foreach ($package in $toPublish) {
-        $response = Send-Package $package
+        $response = Send-Package $endpoint $package
         if ($response.Success) {
             Write-Host "$($package.Label) was accepted by the official NuGet client."
             continue

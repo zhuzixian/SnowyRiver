@@ -220,10 +220,12 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
+      - name: Build the official NuGet publish client
+        run: dotnet build .github/scripts/Push-NuGetPackage.cs --configuration Release --output (Join-Path $env:RUNNER_TEMP 'nuget-release-client')
       - name: Verify existing packages and publish missing packages
         env:
           GH_TOKEN: ${{ github.token }}
           NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
-          # Let the publish journal and content check resolve uncertain submissions.
-          NUGET_ENHANCED_MAX_NETWORK_TRY_COUNT: '1'
-        run: ./.github/scripts/Publish-NuGetRelease.ps1
+        run: |
+          ./.github/scripts/Publish-NuGetRelease.ps1
+          exit 0

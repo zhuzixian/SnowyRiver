@@ -1,0 +1,59 @@
+name: Recover the original v11.0.0 NuGet release
+
+on:
+  push:
+    branches: [codex/recover-nuget-v11-original-packages]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: publish-nuget
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'zhuzixian/SnowyRiver' && github.event.created
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 6c0ad651980285335ed6b425681b6d7318b97cd2
+          path: verified-source
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.101'
+      - name: Restore the 54 original packages from the verified independent backup
+        working-directory: verified-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseCommit = '6c0ad651980285335ed6b425681b6d7318b97cd2'
+          $repo = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $tag = Invoke-RestMethod "$repo/git/ref/tags/v11.0.0" -Headers $headers -TimeoutSec 30
+          if ($tag.object.type -ne 'commit' -or $tag.object.sha -ne $releaseCommit) { throw 'The original release tag has changed.' }
+          $original = Invoke-RestMethod "$repo/actions/runs/50957822487" -Headers $headers -TimeoutSec 30
+          if ($original.status -ne 'completed' -or $original.conclusion -ne 'failure' -or $original.run_attempt -ne 2) {
+            throw 'The original release is no longer in the expected paused state.'
+          }
+          $env:GITHUB_REF = 'refs/tags/v11.0.0'
+          $env:GITHUB_REF_NAME = 'v11.0.0'
+          $path = Join-Path $env:GITHUB_WORKSPACE 'restored-release-packages'
+          ./.github/scripts/NuGetReleasePackages.ps1 -Mode Restore -Version '11.0.0' -RunId 50957822487 -ArtifactId 17505751551 -PackageDirectory $path
+          $packages = @(Get-ChildItem -LiteralPath $path -File -Filter '*.nupkg')
+          if ($packages.Count -ne 54 -or ($packages.Name -match '(^|\.)Tests?(\.|$)')) { throw 'The restored package inventory is not the audited 54-library release.' }
+          Write-Host 'Restored all 54 original v11.0.0 libraries. No test packages.'
+      - name: Verify existing packages and publish missing packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_ENHANCED_MAX_NETWORK_TRY_COUNT: '1'
+        run: ./.github/scripts/Publish-NuGetRelease.ps1 -PackageDirectory restored-release-packages -PushTimeoutSeconds 90

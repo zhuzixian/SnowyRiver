@@ -13,6 +13,7 @@ env:
   DOTNET_VERSION: '11.0.x'
   BUILD_CONFIGURATION: Release
   REGRESSION_TRX_PREFIX: non-hardware-${{ github.run_id }}-${{ github.run_attempt }}
+  RECEIPT_IDENTITY_FIXTURE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-receipt-mismatch-e2e' }}
 
 jobs:
   verify:
@@ -94,6 +95,26 @@ jobs:
         id: record-windows-verification
         if: github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository
         run: python ../.github/scripts/windows_verification.py --record (Join-Path $env:RUNNER_TEMP 'windows-verification.json')
+      - name: Restore the exact first-attempt receipt in the identity fixture
+        if: env.RECEIPT_IDENTITY_FIXTURE == 'true' && github.run_attempt == 2 && steps.record-windows-verification.outcome == 'success'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/receipt-identity-fixture
+          key: receipt-identity-fixture-${{ github.run_id }}
+          fail-on-cache-miss: true
+      - name: Substitute the first-attempt receipt before the normal upload
+        if: env.RECEIPT_IDENTITY_FIXTURE == 'true' && github.run_attempt == 2 && steps.record-windows-verification.outcome == 'success'
+        run: |
+          $pending = Join-Path $env:RUNNER_TEMP 'windows-verification.json'
+          $archived = Join-Path $env:RUNNER_TEMP 'receipt-identity-fixture/windows-verification.json'
+          $new = Get-Content -Raw -LiteralPath $pending | ConvertFrom-Json
+          $old = Get-Content -Raw -LiteralPath $archived | ConvertFrom-Json
+          if ($new.attempt -ne 2 -or $old.attempt -ne 1 -or $new.run_id -ne [long]$env:GITHUB_RUN_ID -or $old.run_id -ne $new.run_id -or $old.pr -ne $new.pr -or $old.head_sha -ne $new.head_sha -or ($old.inputs | ConvertTo-Json -Compress) -cne ($new.inputs | ConvertTo-Json -Compress)) {
+            throw 'The two receipts must differ only in their attempt number.'
+          }
+          Copy-Item -LiteralPath $archived -Destination $pending -Force
+          $hash = (Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash
+          Write-Host "STALE_RECEIPT_FIXTURE attempt 2 recorded normally; upload uses the exact attempt 1 document, SHA-256 $hash"
       - name: Upload Windows verification receipt
         if: steps.record-windows-verification.outcome == 'success'
         uses: actions/upload-artifact@v4
@@ -103,6 +124,21 @@ jobs:
           retention-days: 2
           overwrite: true
           if-no-files-found: error
+      - name: Stage the first-attempt verification receipt for the identity fixture
+        id: snapshot-receipt-identity-fixture
+        if: env.RECEIPT_IDENTITY_FIXTURE == 'true' && github.run_attempt == 1 && steps.record-windows-verification.outcome == 'success'
+        run: |
+          $snapshot = Join-Path $env:RUNNER_TEMP 'receipt-identity-fixture'
+          New-Item -ItemType Directory -Path $snapshot | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-verification.json') -Destination $snapshot
+          $hash = (Get-FileHash -LiteralPath (Join-Path $snapshot 'windows-verification.json') -Algorithm SHA256).Hash
+          Write-Host "ORIGINAL_RECEIPT_FIXTURE_SHA256 $hash"
+      - name: Preserve the first-attempt receipt across the whole rerun
+        if: env.RECEIPT_IDENTITY_FIXTURE == 'true' && steps.snapshot-receipt-identity-fixture.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/receipt-identity-fixture
+          key: receipt-identity-fixture-${{ github.run_id }}
       - name: Find the original release artifact on rerun
         id: existing-release
         if: github.ref_type == 'tag' && github.run_attempt > 1

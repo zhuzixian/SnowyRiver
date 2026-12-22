@@ -13,7 +13,7 @@ env:
   DOTNET_VERSION: '11.0.x'
   BUILD_CONFIGURATION: Release
   REGRESSION_TRX_PREFIX: non-hardware-${{ github.run_id }}-${{ github.run_attempt }}
-  RECEIPT_IDENTITY_FIXTURE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-receipt-mismatch-e2e' }}
+  RECEIPT_IDENTITY_FIXTURE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/windows-receipt-mismatch-recovery-e2e' }}
 
 jobs:
   verify:

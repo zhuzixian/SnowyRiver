@@ -1,10 +1,8 @@
 name: Build, test and release NuGet packages
 
 on:
-  pull_request:
   push:
-    branches: [main]
-    tags: ['v*', '!v0.0.0-recovery-e2e.*']
+    tags: ['v0.0.0-recovery-e2e.1798105693.fifth409']
 
 permissions:
   contents: read
@@ -49,7 +47,7 @@ jobs:
           }
           "RELEASE_VERSION=$($Matches.version)" >> $env:GITHUB_ENV
       - name: Restore and build
-        if: steps.existing-verification.outputs.run-id == ''
+        if: (github.run_attempt == 1 || github.run_attempt >= 17) && steps.existing-verification.outputs.run-id == ''
         run: |
           $version = @()
           if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
@@ -75,7 +73,7 @@ jobs:
           path: ${{ runner.temp }}/test-isolation
       - name: Run the non-hardware regression suite
         id: test-regression
-        if: steps.existing-verification.outputs.run-id == ''
+        if: (github.run_attempt == 1 || github.run_attempt >= 17) && steps.existing-verification.outputs.run-id == ''
         timeout-minutes: 12
         run: |
           $version = @()
@@ -136,7 +134,12 @@ jobs:
         working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -Recover
+        run: |
+          if ($env:GITHUB_RUN_ATTEMPT -eq '10') {
+            ./.github/tests/Invoke-BackupUnavailable.ps1
+          } else {
+            ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -Recover
+          }
       - name: Pack the verified build
         id: pack-release
         if: github.ref_type == 'tag' && steps.existing-release.outputs.artifact-id == '' && steps.restore-release.outputs.cache-hit != 'true' && steps.recover-release.outputs.recovered != 'true'
@@ -172,7 +175,7 @@ jobs:
           if-no-files-found: error
 
   backup:
-    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    if: github.ref == 'refs/tags/v0.0.0-recovery-e2e.1798105693.fifth409'
     needs: verify
     runs-on: windows-latest
     timeout-minutes: 15
@@ -190,14 +193,14 @@ jobs:
         run: ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -SourceArtifactId $env:SOURCE_ARTIFACT_ID
 
   publish:
-    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    if: github.ref == 'refs/tags/v0.0.0-recovery-e2e.1798105693.fifth409'
     needs: [verify, backup]
     runs-on: windows-latest
     permissions:
       contents: read
       actions: read
     concurrency:
-      group: publish-nuget
+      group: nuget-backup-nineteenth-${{ github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -222,10 +225,142 @@ jobs:
           dotnet-version: ${{ env.DOTNET_VERSION }}
       - name: Build the official NuGet publish client
         run: dotnet build .github/scripts/Push-NuGetPackage.cs --configuration Release --output (Join-Path $env:RUNNER_TEMP 'nuget-release-client')
+      - name: Identify the previous temporary feed
+        id: previous-feed
+        if: github.run_attempt > 1
+        run: |
+          # Attempts 10, 12, 14, 16 and 18 stop before the publish job.
+          $previous = switch ($env:GITHUB_RUN_ATTEMPT) {
+            '11' { 9 }
+            '13' { 11 }
+            '15' { 13 }
+            '17' { 15 }
+            '19' { 17 }
+            default { [int]$env:GITHUB_RUN_ATTEMPT - 1 }
+          }
+          "name=nuget-backup-nineteenth-feed-$env:GITHUB_RUN_ID-attempt-$previous" >> $env:GITHUB_OUTPUT
+      - name: Restore the temporary feed from the previous attempt
+        if: github.run_attempt > 1
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.previous-feed.outputs.name }}
+          path: ${{ runner.temp }}/nuget-feed-state
+          fail-on-cache-miss: true
+      - name: Start a temporary NuGet service on this runner
+        run: |
+          $scenario = $env:GITHUB_REF_NAME.Split('.')[-1]
+          if ($scenario -cnotin @('fifth409')) { throw 'Unexpected temporary feed scenario.' }
+          "TEST_SCENARIO=$scenario" >> $env:GITHUB_ENV
+          $server = (Resolve-Path '.github/tests/nuget_fault_feed.py').Path
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          $ready = Join-Path $env:RUNNER_TEMP 'nuget-feed-url.txt'
+          $process = Start-Process -FilePath (python -c 'import sys; print(sys.executable)') -ArgumentList @(
+            ('"{0}"' -f $server), 'serve', ('"{0}"' -f $state), 'nupkgs', $env:GITHUB_RUN_ATTEMPT, ('"{0}"' -f $ready), $scenario
+          ) -WindowStyle Hidden -PassThru
+          for ($check = 0; $check -lt 100 -and !(Test-Path -LiteralPath $ready); $check++) {
+            if ($process.HasExited) { throw 'The temporary NuGet server exited unexpectedly.' }
+            Start-Sleep -Milliseconds 100
+          }
+          $url = Get-Content -LiteralPath $ready -Raw
+          if ($url -notmatch '^http://127\.0\.0\.1:[0-9]+/v3/index\.json$') { throw 'Expected a loopback NuGet source.' }
+          "TEST_NUGET_SOURCE=$url" >> $env:GITHUB_ENV
       - name: Verify existing packages and publish missing packages
+        id: publish-test
         env:
           GH_TOKEN: ${{ github.token }}
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: fixture-only
         run: |
-          ./.github/scripts/Publish-NuGetRelease.ps1
+          ./.github/scripts/Publish-NuGetRelease.ps1 -AllowLoopback -Source $env:TEST_NUGET_SOURCE
           exit 0
+      - name: Audit the original artifact and every push
+        id: audit
+        if: always()
+        env:
+          RELEASE_ARTIFACT_ID: ${{ needs.verify.outputs.release-artifact-id }}
+          PUBLISH_OUTCOME: ${{ steps.publish-test.outcome }}
+        run: |
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          python .github/tests/nuget_fault_feed.py audit $state nupkgs $env:GITHUB_RUN_ATTEMPT $env:RELEASE_ARTIFACT_ID $env:PUBLISH_OUTCOME $env:TEST_SCENARIO
+          exit $LASTEXITCODE
+      - name: Verify the competing package became visible
+        id: confirm-visible
+        if: always() && github.run_attempt == 2 && steps.audit.outcome == 'success'
+        run: |
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          $receipt = Get-Content -Raw -LiteralPath (Join-Path $state 'conflict-409.json') | ConvertFrom-Json
+          if ($env:TEST_NUGET_SOURCE -notmatch '^http://127\.0\.0\.1:[0-9]+/v3/index\.json$' -or
+              $receipt.id -notmatch '^[a-z0-9_.-]+$' -or $receipt.version -notmatch '^[a-z0-9.-]+$') {
+            throw 'Expected the original receipt and the loopback source.'
+          }
+          $url = $env:TEST_NUGET_SOURCE.Replace('/v3/index.json', "/flat/$($receipt.id)/$($receipt.version)/$($receipt.id).$($receipt.version).nupkg")
+          $path = Join-Path $env:RUNNER_TEMP 'observed-package.nupkg'
+          $before = (Invoke-WebRequest $url -OutFile $path -PassThru -SkipHttpErrorCheck -TimeoutSec 15).StatusCode
+          if ($before -ne 404) { throw 'The package became visible before the fault was released.' }
+          Start-Sleep -Seconds 4
+          New-Item -ItemType File -Path (Join-Path $state 'index-visible') | Out-Null
+          $after = (Invoke-WebRequest $url -OutFile $path -PassThru -SkipHttpErrorCheck -TimeoutSec 15).StatusCode
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+          if ($after -ne 200 -or $hash -ine $receipt.sha256 -or $hash -ieq $receipt.original_sha256) { throw 'Expected the same-version competing package to become visible with different contents.' }
+          [ordered]@{id=$receipt.id;version=$receipt.version;before=$before;after=$after;sha256=$hash} |
+            ConvertTo-Json -Compress | Tee-Object -FilePath (Join-Path $state 'visibility-confirmed.json')
+      - name: Restore original contents on the temporary feed
+        id: confirm-repair
+        if: always() && github.run_attempt == 3 && steps.audit.outcome == 'success'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          $receipt = Get-Content -Raw -LiteralPath (Join-Path $state 'conflict-409.json') | ConvertFrom-Json
+          if ($env:TEST_NUGET_SOURCE -notmatch '^http://127\.0\.0\.1:[0-9]+/v3/index\.json$' -or
+              $receipt.id -notmatch '^[a-z0-9_.-]+$' -or $receipt.version -notmatch '^[a-z0-9.-]+$' -or
+              $receipt.sha256 -ieq $receipt.original_sha256) {
+            throw 'Expected a recorded competing package on the loopback feed.'
+          }
+          $filename = "$($receipt.id).$($receipt.version).nupkg"
+          $url = $env:TEST_NUGET_SOURCE.Replace('/v3/index.json', "/flat/$($receipt.id)/$($receipt.version)/$filename")
+          $evidence = Join-Path $state 'conflicting-package.bin'
+          $before = (Invoke-WebRequest $url -OutFile $evidence -PassThru -SkipHttpErrorCheck -TimeoutSec 15).StatusCode
+          $beforeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $evidence).Hash
+          if ($before -ne 200 -or $beforeHash -ine $receipt.sha256) { throw 'The expected competing package must be visible before repair.' }
+          $original = Join-Path 'nupkgs' $filename
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $original).Hash -ine $receipt.original_sha256) {
+            throw 'The restored original package does not match the recorded digest.'
+          }
+          $pending = Join-Path $state "$filename.pending"
+          $destination = Join-Path $state $filename
+          Copy-Item -LiteralPath $original -Destination $pending
+          [IO.File]::Move($pending, $destination, $true)
+          $observed = Join-Path $env:RUNNER_TEMP 'verified-repaired-package.nupkg'
+          $after = (Invoke-WebRequest $url -OutFile $observed -PassThru -SkipHttpErrorCheck -TimeoutSec 15).StatusCode
+          $afterHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $observed).Hash
+          if ($after -ne 200 -or $afterHash -ine $receipt.original_sha256) { throw 'The original bytes must be visible before attempt four.' }
+          [ordered]@{id=$receipt.id;version=$receipt.version;before=$before;after=$after;before_sha256=$beforeHash;after_sha256=$afterHash} |
+            ConvertTo-Json -Compress | Tee-Object -FilePath (Join-Path $state 'repair-confirmed.json')
+      - name: Temporarily hide one published package
+        id: hide-published
+        if: always() && github.run_attempt == 5 && steps.audit.outcome == 'success'
+        run: ./.github/tests/Set-TemporaryFeedVisibility.ps1 -Mode Hide -Source $env:TEST_NUGET_SOURCE
+      - name: Restore visibility of the published package
+        id: show-published
+        if: always() && github.run_attempt == 6 && steps.audit.outcome == 'success'
+        run: ./.github/tests/Set-TemporaryFeedVisibility.ps1 -Mode Show -Source $env:TEST_NUGET_SOURCE
+      - name: Replace the published package with different content
+        id: replace-published
+        if: always() && github.run_attempt == 7 && steps.audit.outcome == 'success'
+        run: ./.github/tests/Set-TemporaryFeedContents.ps1 -Mode Replace -Source $env:TEST_NUGET_SOURCE
+      - name: Restore original content of the published package
+        id: restore-published-content
+        if: always() && github.run_attempt == 8 && steps.audit.outcome == 'success'
+        run: ./.github/tests/Set-TemporaryFeedContents.ps1 -Mode Restore -Source $env:TEST_NUGET_SOURCE
+      - name: Preserve this attempt's temporary feed
+        if: always() && steps.audit.outcome == 'success' && (github.run_attempt != 2 || steps.confirm-visible.outcome == 'success') && (github.run_attempt != 3 || steps.confirm-repair.outcome == 'success') && (github.run_attempt != 5 || steps.hide-published.outcome == 'success') && (github.run_attempt != 6 || steps.show-published.outcome == 'success') && (github.run_attempt != 7 || steps.replace-published.outcome == 'success') && (github.run_attempt != 8 || steps.restore-published-content.outcome == 'success')
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nuget-feed-state
+          key: nuget-backup-nineteenth-feed-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.audit.outcome == 'success' && (github.run_attempt != 2 || steps.confirm-visible.outcome == 'success') && (github.run_attempt != 3 || steps.confirm-repair.outcome == 'success') && (github.run_attempt != 5 || steps.hide-published.outcome == 'success') && (github.run_attempt != 6 || steps.show-published.outcome == 'success') && (github.run_attempt != 7 || steps.replace-published.outcome == 'success') && (github.run_attempt != 8 || steps.restore-published-content.outcome == 'success')
+        with:
+          name: nuget-feed-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nuget-feed-state
+          if-no-files-found: error
+          retention-days: 3

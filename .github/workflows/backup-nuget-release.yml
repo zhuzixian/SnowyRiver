@@ -38,6 +38,24 @@ jobs:
             throw 'Back up a NuGet release on its original release tag.'
           }
           ./.github/scripts/NuGetReleasePackages.ps1 -Mode Backup -Version $Matches.version -RunId $env:RELEASE_RUN_ID -ArtifactId $env:SOURCE_ARTIFACT_ID -PackageDirectory nuget-backup
+      - name: Prepare the isolated backup fault for the next attempt
+        if: github.ref == 'refs/tags/v0.0.0-recovery-e2e.1798179064.fifth409'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: |
+          if ($env:RELEASE_RUN_ID -notmatch '^[1-9][0-9]*$') { throw 'Invalid isolated release run ID.' }
+          $api = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $release = Invoke-RestMethod "$api/runs/$env:RELEASE_RUN_ID" -Headers $headers -TimeoutSec 30
+          if ($release.head_branch -cne $env:GITHUB_REF_NAME -or $release.path -cne '.github/workflows/publish.yml' -or
+              $release.head_sha -cne $env:GITHUB_SHA -or $release.event -cne 'push') {
+            throw 'Expected the exact isolated release run.'
+          }
+          if ($release.run_attempt -eq 27 -and $release.status -ceq 'completed' -and $release.conclusion -ceq 'success') {
+            python -B .github/tests/change_backup_manifest_hash.py nuget-backup
+            exit $LASTEXITCODE
+          }
       - name: Upload the independent backup
         uses: actions/upload-artifact@v4
         with:

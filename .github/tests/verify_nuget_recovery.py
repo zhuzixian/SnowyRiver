@@ -168,8 +168,10 @@ class RecoveryCheck:
                 backup["digest"] == original["digest"], "The original independent backup changed.")
 
     def cache(self, key):
-        rows = self.api.get("/actions/caches", key=key, ref=self.ref)["actions_caches"]
-        return find_one([row for row in rows if row["key"] == key and row["ref"] == self.ref], f"cache {key}")
+        # The cache service can report tag scopes with an extra refs/heads/ prefix.
+        rows = self.api.get("/actions/caches", key=key)["actions_caches"]
+        scopes = (self.ref, f"refs/heads/{self.ref}")
+        return find_one([row for row in rows if row["key"] == key and row["ref"] in scopes], f"cache {key}")
 
     def jobs(self, attempt, result):
         def completed():

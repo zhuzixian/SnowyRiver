@@ -1,0 +1,31 @@
+name: Test NuGet release recovery
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the three release recovery attempts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUGET_RECOVERY_OUTPUT: ${{ runner.temp }}/nuget-recovery-evidence
+        run: python3 -B .github/tests/verify_nuget_recovery.py
+      - name: Upload the recovery report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-recovery-report
+          path: ${{ runner.temp }}/nuget-recovery-evidence
+          if-no-files-found: error
+          retention-days: 7

@@ -80,8 +80,12 @@ if (!$RunId -or !$env:GH_TOKEN) { throw 'The release run ID and GitHub authentic
 $api = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions"
 $headers = @{ Accept = 'application/vnd.github+json'; Authorization = "Bearer $env:GH_TOKEN" }
 $run = Invoke-RestMethod "$api/runs/$RunId" -TimeoutSec 30 -Headers $headers
+# Only the reserved recovery-test tag may use a dispatched source run.
+$expectedEvent = if ($env:GITHUB_REF -cmatch '^refs/tags/v0\.0\.0-recovery-e2e\.manual\.[1-9][0-9]*\.[1-9][0-9]*$') {
+    'workflow_dispatch'
+} else { 'push' }
 if ($run.id -ne $RunId -or $run.repository.full_name -ine $env:GITHUB_REPOSITORY -or
-    $run.path -cne '.github/workflows/publish.yml' -or $run.event -cne 'push' -or
+    $run.path -cne '.github/workflows/publish.yml' -or $run.event -cne $expectedEvent -or
     $run.head_branch -cne $env:GITHUB_REF_NAME -or $run.head_sha -ine $commit) {
     throw 'The original run is not a publish workflow run for this repository, ref and commit.'
 }

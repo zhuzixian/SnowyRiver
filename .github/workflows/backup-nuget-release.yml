@@ -12,6 +12,10 @@ on:
         description: Verified NuGet package artifact ID from the publish run
         required: true
         type: string
+      recovery_test_fault:
+        description: Inject a package version mismatch for the reserved recovery test
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,6 +42,12 @@ jobs:
             throw 'Back up a NuGet release on its original release tag.'
           }
           ./.github/scripts/NuGetReleasePackages.ps1 -Mode Backup -Version $Matches.version -RunId $env:RELEASE_RUN_ID -ArtifactId $env:SOURCE_ARTIFACT_ID -PackageDirectory nuget-backup
+      - name: Inject a package version mismatch
+        if: inputs.recovery_test_fault
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: ./.github/tests/Set-NuGetRecoveryTestFault.ps1
       - name: Upload the independent backup
         uses: actions/upload-artifact@v4
         with:

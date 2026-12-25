@@ -61,6 +61,10 @@ jobs:
         if: github.ref_type != 'tag' && steps.existing-verification.outputs.run-id == ''
         working-directory: .
         run: python -B -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Test NuGet backup manifest validation
+        if: github.ref_type != 'tag' && steps.existing-verification.outputs.run-id == ''
+        working-directory: .
+        run: ./.github/tests/Test-NuGetBackupManifest.ps1 -ScratchDirectory $env:RUNNER_TEMP
       - name: Compare isolated, reordered and empty-directory tests
         id: test-isolation
         if: github.ref_type != 'tag' && steps.existing-verification.outputs.run-id == ''

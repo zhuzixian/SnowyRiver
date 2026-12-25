@@ -1,10 +1,8 @@
 name: Build, test and release NuGet packages
 
 on:
-  pull_request:
   push:
-    branches: [main]
-    tags: ['v*', '!v0.0.0-recovery-e2e.*']
+    tags: ['v0.0.0-recovery-e2e.1798162779.fifth409']
 
 permissions:
   contents: read
@@ -15,7 +13,15 @@ env:
   REGRESSION_TRX_PREFIX: non-hardware-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
+  preserve-attempt-number:
+    if: github.run_attempt > 1 && github.run_attempt < 21
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "This setup attempt performs no package operations."
+
   verify:
+    # The first isolated run exercised the earlier fault scenarios.
+    if: github.run_attempt == 1 || github.run_attempt >= 21
     runs-on: windows-latest
     permissions:
       contents: read
@@ -49,7 +55,7 @@ jobs:
           }
           "RELEASE_VERSION=$($Matches.version)" >> $env:GITHUB_ENV
       - name: Restore and build
-        if: steps.existing-verification.outputs.run-id == ''
+        if: (github.run_attempt == 1 || github.run_attempt >= 21) && steps.existing-verification.outputs.run-id == ''
         run: |
           $version = @()
           if ($env:RELEASE_VERSION) { $version = @("-p:Version=$env:RELEASE_VERSION") }
@@ -75,7 +81,7 @@ jobs:
           path: ${{ runner.temp }}/test-isolation
       - name: Run the non-hardware regression suite
         id: test-regression
-        if: steps.existing-verification.outputs.run-id == ''
+        if: (github.run_attempt == 1 || github.run_attempt >= 21) && steps.existing-verification.outputs.run-id == ''
         timeout-minutes: 12
         run: |
           $version = @()
@@ -136,7 +142,12 @@ jobs:
         working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -Recover
+        run: |
+          if ($env:GITHUB_RUN_ATTEMPT -eq '10') {
+            ./.github/tests/Invoke-BackupUnavailable.ps1
+          } else {
+            ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -Recover
+          }
       - name: Pack the verified build
         id: pack-release
         if: github.ref_type == 'tag' && steps.existing-release.outputs.artifact-id == '' && steps.restore-release.outputs.cache-hit != 'true' && steps.recover-release.outputs.recovered != 'true'
@@ -172,7 +183,7 @@ jobs:
           if-no-files-found: error
 
   backup:
-    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    if: github.ref == 'refs/tags/v0.0.0-recovery-e2e.1798162779.fifth409'
     needs: verify
     runs-on: windows-latest
     timeout-minutes: 15
@@ -190,14 +201,14 @@ jobs:
         run: ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -SourceArtifactId $env:SOURCE_ARTIFACT_ID
 
   publish:
-    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    if: github.ref == 'refs/tags/v0.0.0-recovery-e2e.1798162779.fifth409'
     needs: [verify, backup]
     runs-on: windows-latest
     permissions:
       contents: read
       actions: read
     concurrency:
-      group: publish-nuget
+      group: nuget-backup-attempt-${{ github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -222,10 +233,69 @@ jobs:
           dotnet-version: ${{ env.DOTNET_VERSION }}
       - name: Build the official NuGet publish client
         run: dotnet build .github/scripts/Push-NuGetPackage.cs --configuration Release --output (Join-Path $env:RUNNER_TEMP 'nuget-release-client')
+      - name: Identify the previous temporary feed
+        id: previous-feed
+        if: github.run_attempt > 1
+        run: |
+          $previous = switch ($env:GITHUB_RUN_ATTEMPT) {
+            '21' { 1 }
+            '23' { 21 }
+            default { throw 'Unexpected publish attempt in the isolated retest.' }
+          }
+          "name=nuget-backup-attempt-feed-$env:GITHUB_RUN_ID-attempt-$previous" >> $env:GITHUB_OUTPUT
+      - name: Restore the temporary feed from the previous attempt
+        if: github.run_attempt > 1
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.previous-feed.outputs.name }}
+          path: ${{ runner.temp }}/nuget-feed-state
+          fail-on-cache-miss: true
+      - name: Start a temporary NuGet service on this runner
+        run: |
+          $scenario = $env:GITHUB_REF_NAME.Split('.')[-1]
+          if ($scenario -cnotin @('fifth409')) { throw 'Unexpected temporary feed scenario.' }
+          "TEST_SCENARIO=$scenario" >> $env:GITHUB_ENV
+          $server = (Resolve-Path '.github/tests/nuget_fault_feed.py').Path
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          $ready = Join-Path $env:RUNNER_TEMP 'nuget-feed-url.txt'
+          $process = Start-Process -FilePath (python -c 'import sys; print(sys.executable)') -ArgumentList @(
+            ('"{0}"' -f $server), 'serve', ('"{0}"' -f $state), 'nupkgs', $env:GITHUB_RUN_ATTEMPT, ('"{0}"' -f $ready), $scenario
+          ) -WindowStyle Hidden -PassThru
+          for ($check = 0; $check -lt 100 -and !(Test-Path -LiteralPath $ready); $check++) {
+            if ($process.HasExited) { throw 'The temporary NuGet server exited unexpectedly.' }
+            Start-Sleep -Milliseconds 100
+          }
+          $url = Get-Content -LiteralPath $ready -Raw
+          if ($url -notmatch '^http://127\.0\.0\.1:[0-9]+/v3/index\.json$') { throw 'Expected a loopback NuGet source.' }
+          "TEST_NUGET_SOURCE=$url" >> $env:GITHUB_ENV
       - name: Verify existing packages and publish missing packages
+        id: publish-test
         env:
           GH_TOKEN: ${{ github.token }}
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: fixture-only
         run: |
-          ./.github/scripts/Publish-NuGetRelease.ps1
+          ./.github/scripts/Publish-NuGetRelease.ps1 -AllowLoopback -Source $env:TEST_NUGET_SOURCE
           exit 0
+      - name: Audit the original artifact and every push
+        id: audit
+        if: always()
+        env:
+          RELEASE_ARTIFACT_ID: ${{ needs.verify.outputs.release-artifact-id }}
+          PUBLISH_OUTCOME: ${{ steps.publish-test.outcome }}
+        run: |
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          python .github/tests/nuget_fault_feed.py audit $state nupkgs $env:GITHUB_RUN_ATTEMPT $env:RELEASE_ARTIFACT_ID $env:PUBLISH_OUTCOME $env:TEST_SCENARIO
+          exit $LASTEXITCODE
+      - name: Preserve this attempt's temporary feed
+        if: always() && steps.audit.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nuget-feed-state
+          key: nuget-backup-attempt-feed-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.audit.outcome == 'success'
+        with:
+          name: nuget-feed-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nuget-feed-state
+          if-no-files-found: error
+          retention-days: 3

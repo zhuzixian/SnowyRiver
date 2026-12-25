@@ -12,8 +12,6 @@ jobs:
     permissions:
       contents: write
       actions: write
-    env:
-      NUGET_RECOVERY_OUTPUT: ${{ runner.temp }}/nuget-recovery-evidence
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,12 +19,13 @@ jobs:
       - name: Run the three release recovery attempts
         env:
           GH_TOKEN: ${{ github.token }}
+          NUGET_RECOVERY_OUTPUT: ${{ runner.temp }}/nuget-recovery-evidence
         run: python3 -B .github/tests/verify_nuget_recovery.py
       - name: Upload the recovery report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nuget-recovery-report
-          path: ${{ env.NUGET_RECOVERY_OUTPUT }}
+          path: ${{ runner.temp }}/nuget-recovery-evidence
           if-no-files-found: error
           retention-days: 7

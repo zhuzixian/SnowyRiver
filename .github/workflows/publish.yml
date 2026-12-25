@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
     tags: ['v*', '!v0.0.0-recovery-e2e.*']
+  workflow_dispatch:
+    inputs:
+      recovery_test:
+        description: Run the temporary NuGet feed scenario on its reserved tag
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +22,7 @@ env:
 
 jobs:
   verify:
+    if: github.event_name != 'workflow_dispatch' || (inputs.recovery_test && github.ref_type == 'tag' && startsWith(github.ref_name, 'v0.0.0-recovery-e2e.manual.'))
     runs-on: windows-latest
     permissions:
       contents: read
@@ -47,7 +54,11 @@ jobs:
           if ($env:GITHUB_REF_NAME -notmatch '^v(?<version>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
             throw 'Use a release tag such as v11.0.1 or v11.0.1-rc.1.'
           }
-          "RELEASE_VERSION=$($Matches.version)" >> $env:GITHUB_ENV
+          $version = $Matches.version
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:GITHUB_REF_NAME -cnotmatch '^v0\.0\.0-recovery-e2e\.manual\.[1-9][0-9]*\.[1-9][0-9]*$') {
+            throw 'The recovery check requires its reserved test tag.'
+          }
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
       - name: Restore and build
         if: steps.existing-verification.outputs.run-id == ''
         run: |
@@ -176,7 +187,10 @@ jobs:
           if-no-files-found: error
 
   backup:
-    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    if: >-
+      github.ref_type == 'tag' &&
+      ((github.event_name == 'push' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.recovery_test && startsWith(github.ref_name, 'v0.0.0-recovery-e2e.manual.')))
     needs: verify
     runs-on: windows-latest
     timeout-minutes: 15
@@ -194,14 +208,17 @@ jobs:
         run: ./.github/scripts/Ensure-NuGetReleaseBackup.ps1 -SourceArtifactId $env:SOURCE_ARTIFACT_ID
 
   publish:
-    if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')
+    if: >-
+      github.ref_type == 'tag' &&
+      ((github.event_name == 'push' && !startsWith(github.ref_name, 'v0.0.0-recovery-e2e.')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.recovery_test && startsWith(github.ref_name, 'v0.0.0-recovery-e2e.manual.')))
     needs: [verify, backup]
     runs-on: windows-latest
     permissions:
       contents: read
       actions: read
     concurrency:
-      group: publish-nuget
+      group: ${{ github.event_name == 'workflow_dispatch' && format('nuget-recovery-test-{0}', github.run_id) || 'publish-nuget' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -226,10 +243,53 @@ jobs:
           dotnet-version: ${{ env.DOTNET_VERSION }}
       - name: Build the official NuGet publish client
         run: dotnet build .github/scripts/Push-NuGetPackage.cs --configuration Release --output (Join-Path $env:RUNNER_TEMP 'nuget-release-client')
+      - name: Restore the temporary feed from the first attempt
+        if: github.event_name == 'workflow_dispatch' && github.run_attempt == 3
+        uses: actions/cache/restore@v4
+        with:
+          key: nuget-recovery-test-feed-${{ github.run_id }}-attempt-1
+          path: ${{ runner.temp }}/nuget-feed-state
+          fail-on-cache-miss: true
+      - name: Start the temporary NuGet feed
+        if: github.event_name == 'workflow_dispatch'
+        run: ./.github/tests/Start-NuGetRecoveryTestFeed.ps1
       - name: Verify existing packages and publish missing packages
+        id: publish-packages
         env:
           GH_TOKEN: ${{ github.token }}
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ github.event_name == 'push' && secrets.NUGET_API_KEY || '' }}
         run: |
-          ./.github/scripts/Publish-NuGetRelease.ps1
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            if ($env:NUGET_RECOVERY_TEST_SOURCE -cnotmatch '^http://127\.0\.0\.1:[0-9]+/v3/index\.json$') {
+              throw 'Expected a temporary loopback NuGet source.'
+            }
+            $env:NUGET_API_KEY = 'fixture-only'
+            ./.github/scripts/Publish-NuGetRelease.ps1 -AllowLoopback -Source $env:NUGET_RECOVERY_TEST_SOURCE
+          } else {
+            ./.github/scripts/Publish-NuGetRelease.ps1
+          }
           exit 0
+      - name: Audit the temporary feed
+        id: audit-feed
+        if: always() && github.event_name == 'workflow_dispatch' && (steps.publish-packages.outcome == 'success' || steps.publish-packages.outcome == 'failure')
+        env:
+          RELEASE_ARTIFACT_ID: ${{ needs.verify.outputs.release-artifact-id }}
+          PUBLISH_OUTCOME: ${{ steps.publish-packages.outcome }}
+        run: |
+          $state = Join-Path $env:RUNNER_TEMP 'nuget-feed-state'
+          python -B .github/tests/nuget_recovery_feed.py audit $state nupkgs $env:GITHUB_RUN_ATTEMPT $env:RELEASE_ARTIFACT_ID $env:PUBLISH_OUTCOME
+          exit $LASTEXITCODE
+      - name: Preserve the partial temporary feed
+        if: always() && steps.audit-feed.outcome == 'success' && github.run_attempt == 1
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nuget-feed-state
+          key: nuget-recovery-test-feed-${{ github.run_id }}-attempt-1
+      - name: Save the temporary feed evidence
+        if: always() && steps.audit-feed.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-feed-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nuget-feed-state
+          if-no-files-found: error
+          retention-days: 3
